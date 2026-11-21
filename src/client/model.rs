@@ -274,6 +274,119 @@ impl HintCard {
     }
 }
 
+/// Shortcuts the desktop actually honours in each empty-desktop state.
+pub(crate) fn desktop_hint_entries(
+    no_windows: bool,
+    has_selection: bool,
+) -> Vec<(&'static str, &'static str, HintAction)> {
+    if no_windows {
+        vec![
+            ("n", "New window", HintAction::NewWindow),
+            ("m", "Menu", HintAction::OpenMenu),
+            ("q", "Detach", HintAction::Detach),
+        ]
+    } else {
+        let mut entries = vec![
+            ("← →", "Select window", HintAction::SelectWindow),
+            ("Enter", "Focus / restore", HintAction::ActivateWindow),
+        ];
+        if has_selection {
+            entries.push(("Delete", "Close selected", HintAction::CloseSelected));
+        }
+        entries.push(("n", "New window", HintAction::NewWindow));
+        entries.push(("m", "Menu", HintAction::OpenMenu));
+        entries.push(("q", "Detach", HintAction::Detach));
+        entries
+    }
+}
+
+pub(crate) fn layout_hint_card(
+    no_windows: bool,
+    has_selection: bool,
+    area: Rect,
+) -> Option<HintCard> {
+    let entries = desktop_hint_entries(no_windows, has_selection);
+
+    let key_width = entries
+        .iter()
+        .map(|(key, _, _)| display_width(key))
+        .max()
+        .unwrap_or(0);
+    let text_width = entries
+        .iter()
+        .map(|(_, label, _)| display_width(label))
+        .max()
+        .unwrap_or(0);
+    let width = (key_width + text_width + 6)
+        .max(24)
+        .min(area.width.saturating_sub(2));
+    let height = entries.len() as u16 + 2;
+    let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+    if height >= desktop_h || width < 12 {
+        return None;
+    }
+
+    let x = area.width.saturating_sub(width) / 2;
+    let y = desktop_h.saturating_sub(height) / 2;
+    Some(HintCard {
+        x,
+        y,
+        width,
+        height,
+        key_width,
+        rows: entries
+            .iter()
+            .enumerate()
+            .map(|(index, (key, label, action))| HintRow {
+                y: y + 1 + index as u16,
+                key,
+                label,
+                action: *action,
+            })
+            .collect(),
+    })
+}
+
+/// Outbound command transport from the client UI to the daemon.
+pub(crate) trait MessageSink {
+    fn send(&self, msg: &crate::protocol::ClientMessage) -> anyhow::Result<()>;
+}
+
+/// Prefix shortcut indicator shown on the right side of the dock when armed or in raw mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrefixBadge {
+    Armed(String),
+    Raw,
+}
+
+/// Read-only view of `ClientApp` consumed by the renderer so drawing never reaches into
+/// controller/input internals.
+pub(crate) struct RenderView<'a> {
+    pub(crate) snapshot: &'a crate::protocol::SessionSnapshot,
+    pub(crate) dock_items: &'a [DockItemBounds],
+    pub(crate) hover_point: Option<(u16, u16)>,
+    pub(crate) desktop_selected: Option<WindowId>,
+    pub(crate) status_notice: Option<&'a str>,
+    pub(crate) prefix_badge: Option<PrefixBadge>,
+    pub(crate) menu: Option<&'a MenuState>,
+    pub(crate) dialog: Option<&'a ConfirmDialog>,
+    pub(crate) rename: Option<&'a RenamePrompt>,
+    pub(crate) hint_card: Option<HintCard>,
+    pub(crate) snap_preview: Option<RectDto>,
+    pub(crate) hovered_resize: Option<(WindowId, ResizeEdges)>,
+    pub(crate) windows: Vec<RenderWindowView<'a>>,
+    pub(crate) cursor_pos: Option<(u16, u16)>,
+}
+
+pub(crate) struct RenderWindowView<'a> {
+    pub(crate) snapshot: &'a crate::protocol::WindowSnapshot,
+    pub(crate) rect: RectDto,
+    pub(crate) focused: bool,
+    pub(crate) dragging: bool,
+    pub(crate) resizing: bool,
+    pub(crate) selection: Option<crate::client::clipboard::PaneSelection>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DockItemBounds {
     pub(crate) x: u16,

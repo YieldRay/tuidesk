@@ -1,10 +1,9 @@
-//! Daemon event loop and IPC client command dispatch.
+//! Daemon event loop and local IPC accept/client threads.
 
-use crate::daemon::shell::discover_system_shells;
-use crate::daemon::state::{ClientConnection, ClientOutbox, SessionState};
+use crate::daemon::state::{ClientOutbox, SessionState};
 use crate::daemon::window::PtyOutputEvent;
 use crate::platform::verify_peer_credentials;
-use crate::protocol::{ClientMessage, ServerMessage, WindowId, read_frame, write_frame};
+use crate::protocol::{ClientMessage, WindowId, read_frame, write_frame};
 use interprocess::local_socket::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +80,7 @@ impl SessionDaemon {
 
         while self.running.load(Ordering::Relaxed) {
             let now = Instant::now();
-            let poll_interval = if self.state.dirty && self.state.has_attached_clients() {
+            let poll_interval = if self.state.is_dirty() && self.state.has_attached_clients() {
                 next_broadcast_delay(
                     now,
                     last_broadcast,
@@ -114,7 +113,7 @@ impl SessionDaemon {
                 if is_ui_cmd {
                     ui_control_changed = true;
                 }
-                if self.state.shutdown {
+                if self.state.should_shutdown() {
                     break;
                 }
             }
@@ -125,7 +124,7 @@ impl SessionDaemon {
                 match out_ev {
                     PtyOutputEvent::Output { id, bytes } => {
                         let bytes_len = bytes.len();
-                        self.handle_pty_output(id, &bytes);
+                        self.state.handle_pty_output(id, &bytes);
                         pty_bytes_this_tick += bytes_len;
                     }
                     PtyOutputEvent::Closed { id } => {
@@ -150,11 +149,11 @@ impl SessionDaemon {
 
             self.state.poll_children();
 
-            if self.state.shutdown {
+            if self.state.should_shutdown() {
                 break;
             }
 
-            if self.state.dirty {
+            if self.state.is_dirty() {
                 let now = Instant::now();
                 let sync_hold = self.state.any_visible_sync_update_active();
                 let ready = ui_control_changed
@@ -178,35 +177,7 @@ impl SessionDaemon {
             }
         }
 
-        self.shutdown_clients_and_windows();
-    }
-
-    fn shutdown_clients_and_windows(&mut self) {
-        for (_, conn) in self.state.clients.drain() {
-            let _ = conn.tx.send(ServerMessage::ShuttingDown);
-            conn.tx.close();
-        }
-        self.state.terminate_all_windows();
-    }
-
-    fn handle_pty_output(&mut self, id: WindowId, bytes: &[u8]) {
-        let is_active_focused = self.state.active_focused_window_id() == Some(id);
-        let mut clipboard_events = Vec::new();
-        if let Some(win) = self.state.window_mut(id) {
-            let (bell_rung, title_changed, clipboard) = win.process_output(bytes);
-            if bell_rung && !is_active_focused {
-                win.has_alert = true;
-                self.state.metadata_dirty = true;
-            }
-            if title_changed {
-                self.state.metadata_dirty = true;
-            }
-            clipboard_events = clipboard;
-            self.state.dirty = true;
-        }
-        for (target, data) in clipboard_events {
-            self.state.broadcast_clipboard(target, data);
-        }
+        self.state.shutdown_all();
     }
 
     fn handle_client_event(
@@ -217,175 +188,14 @@ impl SessionDaemon {
     ) {
         match ev {
             ClientEvent::Connected { client_id, tx } => {
-                self.state.clients.insert(
-                    client_id,
-                    ClientConnection {
-                        tx,
-                        attached: false,
-                        cwd: None,
-                    },
-                );
+                self.state.connect_client(client_id, tx);
             }
             ClientEvent::Disconnected { client_id } => {
-                if let Some(conn) = self.state.clients.remove(&client_id) {
-                    conn.tx.close();
-                }
+                self.state.disconnect_client(client_id);
             }
             ClientEvent::Command { client_id, msg } => {
-                self.handle_client_command(client_id, msg, pty_tx, wake_tx);
-            }
-        }
-    }
-
-    fn handle_client_command(
-        &mut self,
-        client_id: u64,
-        msg: ClientMessage,
-        pty_tx: &SyncSender<PtyOutputEvent>,
-        wake_tx: &Sender<()>,
-    ) {
-        let state = &mut self.state;
-        match msg {
-            ClientMessage::Attach {
-                desktop_cols,
-                desktop_rows,
-                cwd,
-            } => {
-                state.set_desktop_size(desktop_cols, desktop_rows);
-                state.available_shells = discover_system_shells();
-                if let Some(conn) = state.clients.get_mut(&client_id) {
-                    conn.attached = true;
-                    conn.cwd = cwd.clone();
-                }
-                if state.windows.is_empty() {
-                    let _ = state.create_window(None, None, None, cwd, pty_tx, wake_tx);
-                } else {
-                    let active = state.active_space;
-                    state.fit_windows_to_desktop(Some(active));
-                }
-                state.needs_full_broadcast = true;
-                state.mark_metadata_dirty();
-                state.broadcast_snapshot();
-            }
-            ClientMessage::DesktopResize {
-                desktop_cols,
-                desktop_rows,
-            } => {
-                state.set_desktop_size(desktop_cols, desktop_rows);
-                state.fit_windows_to_desktop(None);
-                state.mark_metadata_dirty();
-            }
-            ClientMessage::CreateWindow {
-                rect,
-                shell_path,
-                space,
-                cwd,
-            } => {
-                let effective_cwd = cwd.or_else(|| {
-                    state
-                        .clients
-                        .get(&client_id)
-                        .and_then(|conn| conn.cwd.clone())
-                });
-                if let Err(err) =
-                    state.create_window(rect, shell_path, space, effective_cwd, pty_tx, wake_tx)
-                    && let Some(conn) = state.clients.get(&client_id)
-                {
-                    let _ = conn.tx.send(ServerMessage::Error(format!(
-                        "Failed to create terminal window: {err}"
-                    )));
-                }
-            }
-            ClientMessage::CloseWindow { id } => state.close_window(id),
-            ClientMessage::FocusWindow { id } => state.focus_window(id),
-            ClientMessage::FocusDesktop => {
-                let active = state.active_space;
-                state.focus_in_space(active, None);
-                state.mark_metadata_dirty();
-            }
-            ClientMessage::MoveResizeWindow { id, rect } => state.move_resize_window(id, rect),
-            ClientMessage::SnapWindow {
-                id,
-                slot,
-                desktop_cols,
-                desktop_rows,
-            } => state.snap_window(id, slot, desktop_cols, desktop_rows),
-            ClientMessage::SetMinimized { id, minimized } => state.set_minimized(id, minimized),
-            ClientMessage::ToggleMaximize {
-                id,
-                desktop_cols,
-                desktop_rows,
-            } => state.toggle_maximize(id, desktop_cols, desktop_rows),
-            ClientMessage::HideAllWindows => {
-                let active = state.active_space;
-                for win in &mut state.windows {
-                    if win.space == active {
-                        win.minimized = true;
-                    }
-                }
-                state.focus_in_space(active, None);
-                state.mark_metadata_dirty();
-            }
-            ClientMessage::ShowAllWindows => {
-                let active = state.active_space;
-                for win in &mut state.windows {
-                    if win.space == active {
-                        win.minimized = false;
-                    }
-                }
-                state.repair_focus(active);
-                state.mark_metadata_dirty();
-            }
-            ClientMessage::SwitchSpace { id } => state.switch_space(id),
-            ClientMessage::CreateSpace { name } => state.create_space(name),
-            ClientMessage::RenameSpace { id, name } => state.rename_space(id, &name),
-            ClientMessage::CloseSpace { id } => state.close_space(id),
-            ClientMessage::MoveWindowToSpace { id, space } => state.move_window_to_space(id, space),
-            ClientMessage::PtyInput { id, data } => {
-                let mut dirtied = false;
-                if let Some(win) = state.window_mut(id)
-                    && !win.exited
-                {
-                    if win.parser.screen().scrollback() > 0 {
-                        win.parser.screen_mut().set_scrollback(0);
-                        dirtied = true;
-                    }
-                    if !win.enqueue_input(&data) {
-                        dirtied = true;
-                    }
-                }
-                if dirtied {
-                    state.mark_metadata_dirty();
-                }
-            }
-            ClientMessage::ScrollWindow { id, delta } => {
-                if let Some(win) = state.window_mut(id) {
-                    let cur = win.parser.screen().scrollback() as i32;
-                    let next = (cur + delta).max(0) as usize;
-                    win.parser.screen_mut().set_scrollback(next);
-                    state.mark_metadata_dirty();
-                }
-            }
-            ClientMessage::ResetScroll { id } => {
-                if let Some(win) = state.window_mut(id)
-                    && win.parser.screen().scrollback() != 0
-                {
-                    win.parser.screen_mut().set_scrollback(0);
-                    state.mark_metadata_dirty();
-                }
-            }
-            ClientMessage::RequestSnapshot => {
-                let no_other_attached = !state
-                    .clients
-                    .iter()
-                    .any(|(&id, c)| id != client_id && c.attached);
-                if no_other_attached {
-                    state.needs_full_broadcast = true;
-                }
-                state.send_snapshot_to_client(client_id);
-            }
-            ClientMessage::ShutdownDaemon => {
-                state.shutdown = true;
+                self.state
+                    .handle_client_command(client_id, msg, pty_tx, wake_tx);
             }
         }
     }
@@ -481,24 +291,17 @@ fn handle_client_stream(
 
     thread::spawn(move || {
         let mut r: &interprocess::local_socket::Stream = &stream;
-        loop {
-            match read_frame::<_, ClientMessage>(&mut r) {
-                Ok(Some(msg)) => {
-                    if event_tx
-                        .send(ClientEvent::Command { client_id, msg })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let _ = wake_tx.send(());
-                }
-                Ok(None) | Err(_) => {
-                    outbox.close();
-                    let _ = event_tx.send(ClientEvent::Disconnected { client_id });
-                    let _ = wake_tx.send(());
-                    break;
-                }
+        while let Ok(Some(msg)) = read_frame::<_, ClientMessage>(&mut r) {
+            if event_tx
+                .send(ClientEvent::Command { client_id, msg })
+                .is_err()
+            {
+                break;
             }
+            let _ = wake_tx.send(());
         }
+        outbox.close();
+        let _ = event_tx.send(ClientEvent::Disconnected { client_id });
+        let _ = wake_tx.send(());
     });
 }

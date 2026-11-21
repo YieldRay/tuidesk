@@ -1,27 +1,35 @@
-//! `ClientApp`: client-side state, snapshot reconciliation, hit-testing, and optimistic drag geometry.
+//! `ClientApp`: client-side state machine owning modal routing, hit-testing, input, menus,
+//! and producing a read-only `RenderView` for the renderer.
+
+mod keyboard;
+mod menus;
+mod mouse;
 
 use crate::client::clipboard::PaneSelection;
+use crate::client::dock::layout_dock_items;
 use crate::client::geometry::{
     LinkedNeighbor, clamp_linked_resize_delta, compute_resized_rect, compute_unmaximized_drag_rect,
     detect_snap_slot,
 };
 use crate::client::model::{
-    ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds, HintCard, HitRegion,
-    KeyRoute, MenuKind, MenuState, NATIVE_BUTTON_STYLE, PrefixKey, RenamePrompt, ResizeEdges,
-    button_columns, scrollback_badge_layout,
+    ButtonStyle, ChromeHoverTarget, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds,
+    HintCard, HitRegion, KeyRoute, MenuKind, MenuState, MessageSink, NATIVE_BUTTON_STYLE,
+    PrefixBadge, PrefixKey, RenamePrompt, RenderView, RenderWindowView, ResizeEdges,
+    button_columns, layout_hint_card, scrollback_badge_layout,
 };
-use crate::client::render::layout_hint_card;
+use crate::client::text::{display_width, truncate_display_width};
 use crate::client::{CHROME_TOP, PENDING_GRACE};
 use crate::protocol::{
-    ClientMessage, DOCK_HEIGHT, RectDto, SessionSnapshot, SnapSlot, SpaceId, SpaceSnapshot,
-    WindowId, WindowSnapshot,
+    ClientMessage, CursorStyle, DOCK_HEIGHT, RectDto, SessionSnapshot, SnapSlot, SpaceId,
+    SpaceSnapshot, WindowId, WindowSnapshot,
 };
+use anyhow::Result;
 use ratatui::layout::Rect;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
-pub(crate) enum DragState {
+pub(super) enum DragState {
     Move {
         id: WindowId,
         start_mouse_x: u16,
@@ -43,23 +51,23 @@ pub(crate) enum DragState {
 }
 
 impl DragState {
-    pub(crate) fn id(&self) -> WindowId {
+    pub(super) fn id(&self) -> WindowId {
         match self {
             Self::Move { id, .. } | Self::Resize { id, .. } => *id,
         }
     }
 
-    pub(crate) fn moved(&self) -> bool {
+    pub(super) fn moved(&self) -> bool {
         match self {
             Self::Move { moved, .. } | Self::Resize { moved, .. } => *moved,
         }
     }
 
-    pub(crate) fn is_resizing(&self) -> bool {
+    pub(super) fn is_resizing(&self) -> bool {
         matches!(self, Self::Resize { .. })
     }
 
-    pub(crate) fn start_point(&self) -> (u16, u16) {
+    pub(super) fn start_point(&self) -> (u16, u16) {
         match self {
             Self::Move {
                 start_mouse_x,
@@ -74,7 +82,7 @@ impl DragState {
         }
     }
 
-    pub(crate) fn mark_moved_if(
+    pub(super) fn mark_moved_if(
         &mut self,
         mouse_x: u16,
         mouse_y: u16,
@@ -117,39 +125,39 @@ impl DragState {
 /// Local geometry the daemon has not confirmed yet. Keeping it authoritative until the daemon
 /// echoes it avoids the visible "snap back to old position" flash on mouse release.
 #[derive(Debug, Clone)]
-pub(crate) struct PendingRect {
-    pub(crate) rect: RectDto,
-    pub(crate) set_at: Instant,
+pub(super) struct PendingRect {
+    pub(super) rect: RectDto,
+    pub(super) set_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ClickTarget {
+pub(super) enum ClickTarget {
     TitleBar(WindowId),
     Desktop,
     Pane(WindowId),
 }
 
 pub struct ClientApp {
-    pub snapshot: SessionSnapshot,
-    pub(crate) cwd: Option<String>,
-    pub(crate) drag: Option<DragState>,
-    pub(crate) selection: Option<PaneSelection>,
-    pub(crate) pending_clipboard: Vec<(String, String)>,
-    pub(crate) pending_rects: HashMap<WindowId, PendingRect>,
-    pub(crate) menu: Option<MenuState>,
-    pub(crate) dialog: Option<ConfirmDialog>,
-    pub(crate) rename: Option<RenamePrompt>,
-    pub(crate) desktop_selected: Option<WindowId>,
-    pub(crate) hover_point: Option<(u16, u16)>,
-    pub(crate) last_click: Option<(ClickTarget, (u16, u16), Instant)>,
-    pub(crate) dock_items: Vec<DockItemBounds>,
-    pub(crate) status_notice: Option<(String, Instant)>,
-    pub(crate) prefix_key: PrefixKey,
-    pub(crate) prefix_enabled: bool,
-    pub(crate) prefix_armed: bool,
-    pub(crate) should_detach: bool,
-    pub(crate) quit_daemon: bool,
-    pub(crate) last_live_resize: Option<Instant>,
+    pub(crate) snapshot: SessionSnapshot,
+    cwd: Option<String>,
+    drag: Option<DragState>,
+    selection: Option<PaneSelection>,
+    pending_clipboard: Vec<(String, String)>,
+    pending_rects: HashMap<WindowId, PendingRect>,
+    menu: Option<MenuState>,
+    dialog: Option<ConfirmDialog>,
+    rename: Option<RenamePrompt>,
+    desktop_selected: Option<WindowId>,
+    hover_point: Option<(u16, u16)>,
+    last_click: Option<(ClickTarget, (u16, u16), Instant)>,
+    dock_items: Vec<DockItemBounds>,
+    status_notice: Option<(String, Instant)>,
+    prefix_key: PrefixKey,
+    prefix_enabled: bool,
+    prefix_armed: bool,
+    should_detach: bool,
+    quit_daemon: bool,
+    last_live_resize: Option<Instant>,
 }
 
 impl ClientApp {
@@ -192,12 +200,178 @@ impl ClientApp {
         }
     }
 
-    pub(crate) fn toggle_prefix_shortcuts(&mut self) {
+    // -- narrow runtime interface -------------------------------------------
+
+    pub(crate) fn should_detach(&self) -> bool {
+        self.should_detach
+    }
+
+    pub(crate) fn should_quit_daemon(&self) -> bool {
+        self.quit_daemon
+    }
+
+    pub(crate) fn request_detach(&mut self) {
+        self.should_detach = true;
+    }
+
+    pub(crate) fn queue_clipboard(&mut self, target: String, data: String) {
+        self.pending_clipboard.push((target, data));
+    }
+
+    pub(crate) fn flush_clipboard(&mut self, writer: &mut impl std::io::Write) {
+        if self.pending_clipboard.is_empty() {
+            return;
+        }
+        for (target, data) in self.pending_clipboard.drain(..) {
+            let _ = crate::client::clipboard::write_osc52(writer, &target, &data);
+        }
+    }
+
+    pub(crate) fn set_status_notice(&mut self, msg: String, ttl: Duration) {
+        self.status_notice = Some((msg, Instant::now() + ttl));
+    }
+
+    pub(crate) fn clear_expired_notice(&mut self) -> bool {
+        if let Some((_, expires)) = &self.status_notice
+            && Instant::now() >= *expires
+        {
+            self.status_notice = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn next_notice_timeout(&self) -> Option<Duration> {
+        self.status_notice
+            .as_ref()
+            .map(|(_, exp)| exp.saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn desired_cursor_style(&self) -> CursorStyle {
+        if self.rename.is_some() || self.dialog.is_some() || self.menu.is_some() {
+            return CursorStyle::Default;
+        }
+        self.focused_window()
+            .filter(|w| {
+                !w.minimized && !w.exited && !w.modes.hide_cursor && w.modes.scrollback == 0
+            })
+            .map(|w| w.modes.cursor_style)
+            .unwrap_or(CursorStyle::Default)
+    }
+
+    /// Updates cached dock hit boxes for `area` and constructs a read-only `RenderView` for
+    /// the renderer.
+    pub(crate) fn prepare_render(&mut self, area: Rect) -> RenderView<'_> {
+        self.dock_items = layout_dock_items(&self.snapshot, area);
+        self.render_view(area)
+    }
+
+    /// Builds a read-only `RenderView` using the currently cached dock layout.
+    pub(crate) fn render_view(&self, area: Rect) -> RenderView<'_> {
+        let visible = self.visible_space_windows();
+        let no_visible_windows = visible.is_empty();
+        let hovered_resize = if self.drag.is_none()
+            && self.menu.is_none()
+            && self.dialog.is_none()
+            && self.rename.is_none()
+        {
+            match self.chrome_hover_target(area, self.hover_point) {
+                Some(ChromeHoverTarget::WindowResizeEdge(id, edges)) => Some((id, edges)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let focused_id = self.snapshot.focused_window();
+        let windows = visible
+            .into_iter()
+            .map(|win| {
+                let selection = self.selection.filter(|sel| {
+                    sel.window_id == win.id && (sel.anchor != sel.head || !sel.active)
+                });
+                RenderWindowView {
+                    snapshot: win,
+                    rect: self.effective_rect(win, area),
+                    focused: focused_id == Some(win.id),
+                    dragging: self.is_window_dragging(win.id),
+                    resizing: self.is_window_resizing(win.id),
+                    selection,
+                }
+            })
+            .collect();
+
+        let snap_preview = self.active_snap_preview(area).map(|target| {
+            let (desktop_cols, desktop_rows) = self.effective_desktop_size(area);
+            target.rect(desktop_cols, desktop_rows)
+        });
+        let hint_card = if no_visible_windows && self.menu.is_none() && self.dialog.is_none() {
+            self.hint_card(area)
+        } else {
+            None
+        };
+        let prefix_badge = if self.prefix_armed {
+            Some(PrefixBadge::Armed(self.prefix_key.caret_label()))
+        } else if !self.prefix_enabled {
+            Some(PrefixBadge::Raw)
+        } else {
+            None
+        };
+        let cursor_pos = self.cursor_position(area);
+
+        RenderView {
+            snapshot: &self.snapshot,
+            dock_items: &self.dock_items,
+            hover_point: self.hover_point,
+            desktop_selected: self.desktop_selected,
+            status_notice: self.status_notice.as_ref().map(|(msg, _)| msg.as_str()),
+            prefix_badge,
+            menu: self.menu.as_ref(),
+            dialog: self.dialog.as_ref(),
+            rename: self.rename.as_ref(),
+            hint_card,
+            snap_preview,
+            hovered_resize,
+            windows,
+            cursor_pos,
+        }
+    }
+
+    fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
+        if let Some(prompt) = &self.rename {
+            let (x, y, width, _) = RenamePrompt::layout(area)?;
+            let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+            let text_budget = width.saturating_sub(6) as usize;
+            let shown = truncate_display_width(&prompt.buffer, text_budget);
+            let cx = x + 4 + display_width(&shown);
+            return (cx < x + width - 1 && y + 2 < desktop_h).then_some((cx, y + 2));
+        }
+        if self.dialog.is_some() || self.menu.is_some() {
+            return None;
+        }
+        let win = self.focused_window()?;
+        if win.minimized || win.exited || win.modes.hide_cursor || win.modes.scrollback > 0 {
+            return None;
+        }
+        let rect = self.effective_rect(win, area);
+        let inner_w = rect.width.saturating_sub(2);
+        let inner_h = rect.height.saturating_sub(CHROME_TOP + 1);
+        if win.modes.cursor_col >= inner_w || win.modes.cursor_row >= inner_h {
+            return None;
+        }
+        let cx = rect.x + 1 + win.modes.cursor_col;
+        let cy = rect.y + CHROME_TOP + win.modes.cursor_row;
+        (cx < area.width && cy < area.height.saturating_sub(DOCK_HEIGHT)).then_some((cx, cy))
+    }
+
+    // -- modal & state helpers ----------------------------------------------
+
+    pub(super) fn toggle_prefix_shortcuts(&mut self) {
         self.prefix_enabled = !self.prefix_enabled;
         self.prefix_armed = false;
     }
 
-    pub(crate) fn disarm_prefix(&mut self) -> bool {
+    pub(super) fn disarm_prefix(&mut self) -> bool {
         std::mem::take(&mut self.prefix_armed)
     }
 
@@ -215,14 +389,14 @@ impl ClientApp {
         }
     }
 
-    pub(crate) fn focused_window(&self) -> Option<&WindowSnapshot> {
+    pub(super) fn focused_window(&self) -> Option<&WindowSnapshot> {
         self.snapshot
             .focused_window()
             .and_then(|id| self.window(id))
     }
 
     /// Windows that belong to the active space, in snapshot order.
-    pub(crate) fn space_windows(&self) -> Vec<&WindowSnapshot> {
+    pub(super) fn space_windows(&self) -> Vec<&WindowSnapshot> {
         let active = self.snapshot.active_space;
         self.snapshot
             .windows
@@ -239,7 +413,7 @@ impl ClientApp {
             .map(|w| w.id)
     }
 
-    pub(crate) fn visible_space_windows(&self) -> Vec<&WindowSnapshot> {
+    pub(super) fn visible_space_windows(&self) -> Vec<&WindowSnapshot> {
         let mut windows: Vec<&WindowSnapshot> = self
             .space_windows()
             .into_iter()
@@ -249,15 +423,15 @@ impl ClientApp {
         windows
     }
 
-    pub(crate) fn window(&self, id: WindowId) -> Option<&WindowSnapshot> {
+    pub(super) fn window(&self, id: WindowId) -> Option<&WindowSnapshot> {
         self.snapshot.windows.iter().find(|w| w.id == id)
     }
 
-    pub(crate) fn space_by_id(&self, id: SpaceId) -> Option<&SpaceSnapshot> {
+    pub(super) fn space_by_id(&self, id: SpaceId) -> Option<&SpaceSnapshot> {
         self.snapshot.spaces.iter().find(|space| space.id == id)
     }
 
-    pub(crate) fn focused_on_other_space(&self, space: SpaceId) -> Option<WindowId> {
+    pub(super) fn focused_on_other_space(&self, space: SpaceId) -> Option<WindowId> {
         let focused = self.snapshot.focused_window()?;
         let win = self.window(focused)?;
         (win.space != space).then_some(focused)
@@ -364,7 +538,7 @@ impl ClientApp {
         );
     }
 
-    pub(crate) fn is_window_dragging(&self, id: WindowId) -> bool {
+    pub(super) fn is_window_dragging(&self, id: WindowId) -> bool {
         match &self.drag {
             Some(DragState::Move { id: drag_id, .. }) => *drag_id == id,
             Some(DragState::Resize {
@@ -376,7 +550,7 @@ impl ClientApp {
         }
     }
 
-    pub(crate) fn is_window_resizing(&self, id: WindowId) -> bool {
+    pub(super) fn is_window_resizing(&self, id: WindowId) -> bool {
         match &self.drag {
             Some(DragState::Resize {
                 id: drag_id,
@@ -397,21 +571,22 @@ impl ClientApp {
         detect_snap_slot(mx, my, desktop_cols, desktop_rows)
     }
 
-    pub(crate) fn effective_desktop_size(&self, area: Rect) -> (u16, u16) {
-        if area.width > 0 && area.height > 0 {
-            (area.width, area.height)
+    pub(super) fn effective_desktop_size(&self, area: Rect) -> (u16, u16) {
+        let desktop_cols = if area.width > 0 {
+            area.width
         } else {
-            (
-                area.width.max(self.snapshot.desktop_cols),
-                area.height.max(self.snapshot.desktop_rows),
-            )
-        }
+            self.snapshot.desktop_cols
+        };
+        let desktop_rows = if area.height > 0 {
+            area.height
+        } else {
+            self.snapshot.desktop_rows
+        };
+        (desktop_cols, desktop_rows)
     }
 
     pub(crate) fn effective_rect(&self, win: &WindowSnapshot, area: Rect) -> RectDto {
-        if let Some(drag) = &self.drag
-            && let Some((mx, my)) = self.hover_point
-        {
+        if let (Some(drag), Some((mx, my))) = (&self.drag, self.hover_point) {
             let (desktop_cols, desktop_rows) = self.effective_desktop_size(area);
             match drag {
                 DragState::Move {
@@ -633,6 +808,138 @@ impl ClientApp {
             Some(ClientMessage::FocusWindow { id })
         }
     }
+
+    // -- confirmation helpers shared by keyboard and mouse ------------------
+
+    pub(crate) fn apply_confirm_target(&mut self, target: ConfirmTarget) -> Option<ClientMessage> {
+        match target {
+            ConfirmTarget::Window(id) => Some(ClientMessage::CloseWindow { id }),
+            ConfirmTarget::Space(id) => Some(ClientMessage::CloseSpace { id }),
+            ConfirmTarget::QuitAll => {
+                self.quit_daemon = true;
+                self.should_detach = true;
+                None
+            }
+        }
+    }
+
+    pub(super) fn request_close_space(
+        &mut self,
+        id: SpaceId,
+        area: Rect,
+        sink: &impl MessageSink,
+    ) -> Result<()> {
+        let Some(space) = self.space_by_id(id) else {
+            return Ok(());
+        };
+        if space.window_count == 0 {
+            sink.send(&ClientMessage::CloseSpace { id })?;
+        } else {
+            self.open_close_space_dialog(id, area);
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_close_window(
+        &mut self,
+        id: WindowId,
+        area: Rect,
+        sink: &impl MessageSink,
+    ) -> Result<()> {
+        let needs_confirmation = self.window(id).is_some_and(close_needs_confirmation);
+        if needs_confirmation {
+            self.open_confirm_dialog(id, area);
+        } else {
+            sink.send(&ClientMessage::CloseWindow { id })?;
+        }
+        Ok(())
+    }
+
+    // -- test inspection helpers --------------------------------------------
+
+    #[cfg(test)]
+    pub(crate) fn dock_items(&self) -> &[DockItemBounds] {
+        &self.dock_items
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dock_items(&mut self, items: Vec<DockItemBounds>) {
+        self.dock_items = items;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_dialog(&mut self) {
+        self.dialog = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_rename(&mut self) {
+        self.rename = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_rect(&self, id: WindowId) -> bool {
+        self.pending_rects.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_desktop_selected(&mut self, id: Option<WindowId>) {
+        self.desktop_selected = id;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn desktop_selected(&self) -> Option<WindowId> {
+        self.desktop_selected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn menu(&self) -> Option<&MenuState> {
+        self.menu.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog(&self) -> Option<&ConfirmDialog> {
+        self.dialog.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rename(&self) -> Option<&RenamePrompt> {
+        self.rename.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection(&self) -> Option<PaneSelection> {
+        self.selection
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_rects(&self) -> bool {
+        !self.pending_rects.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_enabled(&self) -> bool {
+        self.prefix_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_clipboard(&self) -> &[(String, String)] {
+        &self.pending_clipboard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_pending_clipboard(&mut self) {
+        self.pending_clipboard.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_armed(&self) -> bool {
+        self.prefix_armed
+    }
+}
+
+pub(crate) fn close_needs_confirmation(win: &WindowSnapshot) -> bool {
+    win.busy && !win.exited
 }
 
 /// Space reached by moving `delta` positions in the dock strip, wrapping around.

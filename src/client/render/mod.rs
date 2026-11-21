@@ -1,20 +1,16 @@
-//! Drawing of the desktop, windows, dock, and modal overlays onto a `ratatui` buffer.
+//! Drawing of the desktop, windows, dock, and modal overlays from a read-only `RenderView`.
 
 mod dock;
 mod overlays;
 mod window;
 
 pub(crate) use dock::render_dock;
-pub(crate) use overlays::layout_hint_card;
 #[cfg(test)]
-pub(crate) use overlays::{desktop_hint_entries, render_dialog, render_menu, render_rename_prompt};
+pub(crate) use overlays::{render_dialog, render_menu, render_rename_prompt};
 pub(crate) use window::render_window;
 
-use crate::client::app::ClientApp;
-use crate::client::model::{ChromeHoverTarget, NATIVE_BUTTON_STYLE, RenamePrompt};
-use crate::client::mouse::chrome_hover_target;
-use crate::client::text::{display_width, truncate_display_width};
-use crate::client::{ACCENT, CHROME_TOP};
+use crate::client::ACCENT;
+use crate::client::model::{NATIVE_BUTTON_STYLE, RenderView};
 use crate::protocol::{DOCK_HEIGHT, RectDto};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -117,71 +113,45 @@ pub(super) fn fill_row(
     }
 }
 
-pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
+pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, view: &RenderView<'_>) {
     // The desktop is intentionally unpainted: cells keep the host terminal's own
     // background instead of tinting it with a wallpaper colour.
-    let visible = app.visible_space_windows();
-    let no_visible_windows = visible.is_empty();
-
-    let hovered_resize =
-        if app.drag.is_none() && app.menu.is_none() && app.dialog.is_none() && app.rename.is_none()
-        {
-            match chrome_hover_target(app, area, app.hover_point) {
-                Some(ChromeHoverTarget::WindowResizeEdge(id, edges)) => Some((id, edges)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-    for win in visible {
-        let is_focused = app.snapshot.focused_window() == Some(win.id);
-        let is_dragging = app.is_window_dragging(win.id);
-        let is_resizing = app.is_window_resizing(win.id);
-        let rect = app.effective_rect(win, area);
-        let hover_edges = hovered_resize
-            .filter(|(id, _)| *id == win.id)
+    for win in &view.windows {
+        let hover_edges = view
+            .hovered_resize
+            .filter(|(id, _)| *id == win.snapshot.id)
             .map(|(_, edges)| edges);
-        let selection = app
-            .selection
-            .filter(|sel| sel.window_id == win.id && (sel.anchor != sel.head || !sel.active));
         render_window(
             buf,
             area,
-            win,
-            rect,
-            is_focused,
-            is_dragging,
-            is_resizing,
-            app.hover_point,
+            win.snapshot,
+            win.rect,
+            win.focused,
+            win.dragging,
+            win.resizing,
+            view.hover_point,
             hover_edges,
-            selection,
+            win.selection,
             NATIVE_BUTTON_STYLE,
         );
     }
 
-    if let Some(target) = app.active_snap_preview(area) {
-        let (desktop_cols, desktop_rows) = app.effective_desktop_size(area);
-        let preview = target.rect(desktop_cols, desktop_rows);
+    if let Some(preview) = view.snap_preview {
         render_snap_preview(buf, area, preview);
     }
 
     // An empty desktop doubles as a keyboard reference instead of dead space.
-    if no_visible_windows
-        && app.menu.is_none()
-        && app.dialog.is_none()
-        && let Some(card) = app.hint_card(area)
-    {
-        overlays::render_desktop_hint(buf, &card, app.hover_point);
+    if let Some(card) = &view.hint_card {
+        overlays::render_desktop_hint(buf, card, view.hover_point);
     }
 
-    render_dock(buf, area, app);
-    if let Some(dialog) = &app.dialog {
+    render_dock(buf, area, view);
+    if let Some(dialog) = view.dialog {
         let mut fitted = dialog.clone();
         fitted.relayout(area);
-        overlays::render_dialog(buf, area, &fitted, app.hover_point);
+        overlays::render_dialog(buf, area, &fitted, view.hover_point);
     }
-    if let Some(prompt) = &app.rename {
+    if let Some(prompt) = view.rename {
         overlays::render_rename_prompt(buf, area, prompt);
     }
 }
@@ -198,37 +168,8 @@ fn render_snap_preview(buf: &mut Buffer, desktop: Rect, rect: RectDto) {
     draw_styled_box(buf, rect.x, rect.y, right, bottom, "┄", "┆", style, false);
 }
 
-pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, area: Rect, app: &ClientApp) {
-    if let Some(prompt) = &app.rename {
-        if let Some((x, y, width, _)) = RenamePrompt::layout(area) {
-            let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-            let text_budget = width.saturating_sub(6) as usize;
-            let shown = truncate_display_width(&prompt.buffer, text_budget);
-            let cx = x + 4 + display_width(&shown);
-            if cx < x + width - 1 && y + 2 < desktop_h {
-                frame.set_cursor_position((cx, y + 2));
-            }
-        }
-        return;
-    }
-    if app.dialog.is_some() || app.menu.is_some() {
-        return;
-    }
-    let Some(win) = app.focused_window() else {
-        return;
-    };
-    if win.minimized || win.exited || win.modes.hide_cursor || win.modes.scrollback > 0 {
-        return;
-    }
-    let rect = app.effective_rect(win, area);
-    let inner_w = rect.width.saturating_sub(2);
-    let inner_h = rect.height.saturating_sub(CHROME_TOP + 1);
-    if win.modes.cursor_col >= inner_w || win.modes.cursor_row >= inner_h {
-        return;
-    }
-    let cx = rect.x + 1 + win.modes.cursor_col;
-    let cy = rect.y + CHROME_TOP + win.modes.cursor_row;
-    if cx < area.width && cy < area.height.saturating_sub(DOCK_HEIGHT) {
-        frame.set_cursor_position((cx, cy));
+pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, view: &RenderView<'_>) {
+    if let Some(pos) = view.cursor_pos {
+        frame.set_cursor_position(pos);
     }
 }

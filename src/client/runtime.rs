@@ -1,16 +1,12 @@
 //! The client's main event loop, terminal setup/teardown, and IPC send path.
 
 use crate::client::app::ClientApp;
-use crate::client::clipboard::write_osc52;
-use crate::client::dock::layout_dock_items;
-use crate::client::keyboard::{handle_key_event, handle_paste};
-use crate::client::model::{ConfirmTarget, KeyRoute, PrefixKey};
-use crate::client::mouse::handle_mouse_event;
+use crate::client::model::{MessageSink, PrefixKey};
 use crate::client::render::{place_cursor, render_desktop};
 use crate::endpoint::{SessionEndpoint, connect_or_spawn_daemon};
 use crate::protocol::{
-    ClientMessage, CursorStyle, ServerMessage, SessionSnapshot, SpaceId, SpaceSnapshot, WindowId,
-    WindowSnapshot, read_frame, write_frame,
+    ClientMessage, CursorStyle, ServerMessage, SessionSnapshot, SpaceSnapshot, read_frame,
+    write_frame,
 };
 use anyhow::{Context, Result};
 use crossterm::cursor::SetCursorStyle;
@@ -80,13 +76,8 @@ impl Write for FrameStdout {
     }
 }
 
-/// Outbound command transport from the client UI to the daemon.
-pub(crate) trait MessageSink {
-    fn send(&self, msg: &ClientMessage) -> Result<()>;
-}
-
 /// Thread-safe socket sender wrapping a local IPC stream.
-pub(crate) struct DaemonSender {
+struct DaemonSender {
     stream: Arc<Stream>,
     write_lock: Mutex<()>,
 }
@@ -274,21 +265,16 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
             }
         }
 
-        if !app.pending_clipboard.is_empty() {
+        {
             let mut stdout = io::stdout();
-            for (target, data) in app.pending_clipboard.drain(..) {
-                let _ = write_osc52(&mut stdout, &target, &data);
-            }
+            app.flush_clipboard(&mut stdout);
         }
 
-        if app.should_detach {
+        if app.should_detach() {
             break;
         }
 
-        if let Some((_, expires)) = &app.status_notice
-            && Instant::now() >= *expires
-        {
-            app.status_notice = None;
+        if app.clear_expired_notice() {
             needs_redraw = true;
         }
 
@@ -305,15 +291,13 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
         // Block until either a daemon snapshot or terminal input arrives (or the next housekeeping
         // timer fires), then drain every immediately queued event before painting one clean frame.
         let wait_timeout = app
-            .status_notice
-            .as_ref()
-            .map(|(_, exp)| exp.saturating_duration_since(Instant::now()))
+            .next_notice_timeout()
             .map_or(SIZE_RECONCILE_INTERVAL, |t| t.min(SIZE_RECONCILE_INTERVAL));
         let first_event = match loop_rx.recv_timeout(wait_timeout) {
             Ok(ev) => Some(ev),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                app.should_detach = true;
+                app.request_detach();
                 None
             }
         };
@@ -328,14 +312,14 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
                     needs_redraw = true;
                 }
                 LoopEvent::DaemonMessage(ServerMessage::CopyToClipboard { target, data }) => {
-                    app.pending_clipboard.push((target, data));
+                    app.queue_clipboard(target, data);
                 }
                 LoopEvent::DaemonMessage(ServerMessage::Error(msg)) => {
-                    app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
+                    app.set_status_notice(msg, Duration::from_secs(4));
                     needs_redraw = true;
                 }
                 LoopEvent::DaemonMessage(ServerMessage::ShuttingDown) | LoopEvent::DaemonClosed => {
-                    app.should_detach = true;
+                    app.request_detach();
                     break;
                 }
                 LoopEvent::DaemonError(err) => {
@@ -350,33 +334,19 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
                 }
                 LoopEvent::Terminal(term_ev) => match term_ev {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        let was_window_route = app.key_route() == KeyRoute::Window;
-                        let had_selection = app.selection.is_some();
-                        let prev_prefix = (app.prefix_enabled, app.prefix_armed);
                         let sz = Size::new(last_reported_size.0, last_reported_size.1);
-                        handle_key_event(&mut app, key, &sender, sz)?;
-                        // Forwarded PTY keys repaint when the daemon sends back the updated screen;
-                        // only redraw immediately if local UI chrome, selection, or prefix state changed.
-                        if !was_window_route
-                            || app.key_route() != KeyRoute::Window
-                            || had_selection
-                            || (app.prefix_enabled, app.prefix_armed) != prev_prefix
-                        {
+                        if app.handle_key_event(key, &sender, sz)? {
                             needs_redraw = true;
                         }
                     }
                     Event::Mouse(mouse) => {
                         let area = Rect::new(0, 0, last_reported_size.0, last_reported_size.1);
-                        if handle_mouse_event(&mut app, mouse, area, &sender)? {
+                        if app.handle_mouse_event(mouse, area, &sender)? {
                             needs_redraw = true;
                         }
                     }
                     Event::Paste(text) => {
-                        let was_window_route = app.key_route() == KeyRoute::Window;
-                        let had_selection = app.selection.is_some();
-                        let was_armed = app.prefix_armed;
-                        handle_paste(&mut app, &text, &sender)?;
-                        if !was_window_route || had_selection || was_armed {
+                        if app.handle_paste(&text, &sender)? {
                             needs_redraw = true;
                         }
                     }
@@ -392,7 +362,7 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
                     _ => {}
                 },
             }
-            if app.should_detach {
+            if app.should_detach() {
                 break;
             }
             processed += 1;
@@ -403,21 +373,11 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
         }
     }
 
-    if app.quit_daemon {
+    if app.should_quit_daemon() {
         sender.send(&ClientMessage::ShutdownDaemon)?;
     }
 
     Ok(())
-}
-
-fn desired_cursor_style(app: &ClientApp) -> CursorStyle {
-    if app.rename.is_some() || app.dialog.is_some() || app.menu.is_some() {
-        return CursorStyle::Default;
-    }
-    app.focused_window()
-        .filter(|w| !w.minimized && !w.exited && !w.modes.hide_cursor && w.modes.scrollback == 0)
-        .map(|w| w.modes.cursor_style)
-        .unwrap_or(CursorStyle::Default)
 }
 
 fn map_cursor_style(style: CursorStyle) -> SetCursorStyle {
@@ -444,71 +404,16 @@ fn draw_frame(
     let _ = crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
     terminal.draw(|frame| {
         let area = frame.area();
-        app.dock_items = layout_dock_items(&app.snapshot, area);
-        render_desktop(frame.buffer_mut(), area, app);
-        place_cursor(frame, area, app);
+        let view = app.prepare_render(area);
+        render_desktop(frame.buffer_mut(), area, &view);
+        place_cursor(frame, &view);
     })?;
-    let next_style = desired_cursor_style(app);
+    let next_style = app.desired_cursor_style();
     if next_style != *active_cursor_style {
         let _ = crossterm::queue!(terminal.backend_mut(), map_cursor_style(next_style));
         *active_cursor_style = next_style;
     }
     let _ = crossterm::queue!(terminal.backend_mut(), EndSynchronizedUpdate);
     frame_out.flush_frame()?;
-    Ok(())
-}
-
-/// Applies a confirmed dialog. Returns a message for the daemon, or `None` when the
-/// action is handled locally (quitting sets the detach flags).
-pub(crate) fn apply_confirm_target(
-    app: &mut ClientApp,
-    target: ConfirmTarget,
-) -> Option<ClientMessage> {
-    match target {
-        ConfirmTarget::Window(id) => Some(ClientMessage::CloseWindow { id }),
-        ConfirmTarget::Space(id) => Some(ClientMessage::CloseSpace { id }),
-        ConfirmTarget::QuitAll => {
-            app.quit_daemon = true;
-            app.should_detach = true;
-            None
-        }
-    }
-}
-
-pub(crate) fn close_needs_confirmation(win: &WindowSnapshot) -> bool {
-    win.busy && !win.exited
-}
-
-/// Empty spaces close immediately; a space holding windows always asks first.
-pub(crate) fn request_close_space(
-    app: &mut ClientApp,
-    id: SpaceId,
-    area: Rect,
-    sink: &impl MessageSink,
-) -> Result<()> {
-    let Some(space) = app.space_by_id(id) else {
-        return Ok(());
-    };
-    if space.window_count == 0 {
-        sink.send(&ClientMessage::CloseSpace { id })?;
-    } else {
-        app.open_close_space_dialog(id, area);
-    }
-    Ok(())
-}
-
-/// Idle shells close immediately; a foreground job prompts for confirmation first.
-pub(crate) fn request_close_window(
-    app: &mut ClientApp,
-    id: WindowId,
-    area: Rect,
-    sink: &impl MessageSink,
-) -> Result<()> {
-    let needs_confirmation = app.window(id).is_some_and(close_needs_confirmation);
-    if needs_confirmation {
-        app.open_confirm_dialog(id, area);
-    } else {
-        sink.send(&ClientMessage::CloseWindow { id })?;
-    }
     Ok(())
 }

@@ -2,87 +2,12 @@
 
 use super::{draw_rounded_box, fill_row};
 use crate::client::ACCENT;
-use crate::client::model::{
-    ConfirmDialog, HintAction, HintCard, HintRow, MenuRow, MenuState, RenamePrompt,
-};
-use crate::client::text::{display_width, truncate_display_width};
+use crate::client::model::{ConfirmDialog, HintCard, MenuRow, MenuState, RenamePrompt};
+use crate::client::text::truncate_display_width;
 use crate::protocol::DOCK_HEIGHT;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-
-/// Shortcuts the desktop actually honours in each empty-desktop state.
-pub(crate) fn desktop_hint_entries(
-    no_windows: bool,
-    has_selection: bool,
-) -> Vec<(&'static str, &'static str, HintAction)> {
-    if no_windows {
-        vec![
-            ("n", "New window", HintAction::NewWindow),
-            ("m", "Menu", HintAction::OpenMenu),
-            ("q", "Detach", HintAction::Detach),
-        ]
-    } else {
-        let mut entries = vec![
-            ("← →", "Select window", HintAction::SelectWindow),
-            ("Enter", "Focus / restore", HintAction::ActivateWindow),
-        ];
-        if has_selection {
-            entries.push(("Delete", "Close selected", HintAction::CloseSelected));
-        }
-        entries.push(("n", "New window", HintAction::NewWindow));
-        entries.push(("m", "Menu", HintAction::OpenMenu));
-        entries.push(("q", "Detach", HintAction::Detach));
-        entries
-    }
-}
-
-pub(crate) fn layout_hint_card(
-    no_windows: bool,
-    has_selection: bool,
-    area: Rect,
-) -> Option<HintCard> {
-    let entries = desktop_hint_entries(no_windows, has_selection);
-
-    let key_width = entries
-        .iter()
-        .map(|(key, _, _)| display_width(key))
-        .max()
-        .unwrap_or(0);
-    let text_width = entries
-        .iter()
-        .map(|(_, label, _)| display_width(label))
-        .max()
-        .unwrap_or(0);
-    let width = (key_width + text_width + 6)
-        .max(24)
-        .min(area.width.saturating_sub(2));
-    let height = entries.len() as u16 + 2;
-    let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-    if height >= desktop_h || width < 12 {
-        return None;
-    }
-
-    let x = area.width.saturating_sub(width) / 2;
-    let y = desktop_h.saturating_sub(height) / 2;
-    Some(HintCard {
-        x,
-        y,
-        width,
-        height,
-        key_width,
-        rows: entries
-            .iter()
-            .enumerate()
-            .map(|(index, (key, label, action))| HintRow {
-                y: y + 1 + index as u16,
-                key,
-                label,
-                action: *action,
-            })
-            .collect(),
-    })
-}
 
 pub(super) fn render_desktop_hint(buf: &mut Buffer, card: &HintCard, hover: Option<(u16, u16)>) {
     let right = card.x + card.width;

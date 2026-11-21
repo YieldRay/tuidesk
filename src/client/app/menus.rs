@@ -1,6 +1,6 @@
 //! Menu, confirmation dialog, and rename prompt builders attached to `ClientApp`.
 
-use crate::client::app::ClientApp;
+use super::ClientApp;
 use crate::client::dock::has_duplicate_titles;
 use crate::client::model::{
     ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt,

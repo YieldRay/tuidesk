@@ -90,25 +90,25 @@ impl vt100::Callbacks for VtCallbacks {
 }
 
 pub(crate) struct ManagedWindow {
-    pub(crate) id: WindowId,
-    pub(crate) space: SpaceId,
-    pub(crate) title: String,
-    pub(crate) rect: RectDto,
-    pub(crate) restore_rect: Option<RectDto>,
-    pub(crate) snap: Option<SnapSlot>,
-    pub(crate) minimized: bool,
-    pub(crate) maximized: bool,
-    pub(crate) z_order: u64,
-    pub(crate) exited: bool,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) exited_at: Option<Instant>,
-    pub(crate) pty_closed_at: Option<Instant>,
-    pub(crate) has_alert: bool,
-    pub(crate) busy: bool,
-    pub(crate) parser: vt100::Parser<VtCallbacks>,
+    id: WindowId,
+    space: SpaceId,
+    title: String,
+    rect: RectDto,
+    restore_rect: Option<RectDto>,
+    snap: Option<SnapSlot>,
+    minimized: bool,
+    maximized: bool,
+    z_order: u64,
+    exited: bool,
+    exit_code: Option<i32>,
+    exited_at: Option<Instant>,
+    pty_closed_at: Option<Instant>,
+    has_alert: bool,
+    busy: bool,
+    parser: vt100::Parser<VtCallbacks>,
     master: Box<dyn MasterPty + Send>,
     input_tx: SyncSender<Vec<u8>>,
-    pub(crate) child: Box<dyn Child + Send + Sync>,
+    child: Box<dyn Child + Send + Sync>,
     last_screen_hash: Option<u64>,
     last_modes: Option<TerminalModes>,
 }
@@ -181,25 +181,232 @@ impl ManagedWindow {
         })
     }
 
-    /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), and
-    /// returns `(bell_rung, title_changed, osc52_clipboard_payloads)` emitted during this chunk.
-    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> (bool, bool, Vec<(String, String)>) {
+    pub(crate) fn id(&self) -> WindowId {
+        self.id
+    }
+
+    pub(crate) fn space(&self) -> SpaceId {
+        self.space
+    }
+
+    pub(crate) fn z_order(&self) -> u64 {
+        self.z_order
+    }
+
+    pub(crate) fn is_visible_in(&self, space: SpaceId) -> bool {
+        self.space == space && !self.minimized
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_running(&self) -> bool {
+        !self.exited
+    }
+
+    pub(crate) fn has_pending_auto_close(&self) -> bool {
+        (self.exited && self.exit_code == Some(0)) || (!self.exited && self.pty_closed_at.is_some())
+    }
+
+    pub(crate) fn ready_for_auto_close(&self, delay: Duration) -> bool {
+        if self.exited {
+            self.exit_code == Some(0) && self.exited_at.is_some_and(|at| at.elapsed() >= delay)
+        } else {
+            self.pty_closed_at.is_some_and(|at| at.elapsed() >= delay)
+        }
+    }
+
+    pub(crate) fn raise_and_show(&mut self, z_order: u64) -> SpaceId {
+        self.minimized = false;
+        self.has_alert = false;
+        self.z_order = z_order;
+        self.space
+    }
+
+    pub(crate) fn set_minimized_state(&mut self, minimized: bool, z_order: Option<u64>) -> SpaceId {
+        self.minimized = minimized;
+        if !minimized {
+            self.has_alert = false;
+            if let Some(z) = z_order {
+                self.z_order = z;
+            }
+        }
+        self.space
+    }
+
+    pub(crate) fn move_to_space(&mut self, space: SpaceId) -> Option<SpaceId> {
+        if self.space == space {
+            return None;
+        }
+        let prev = self.space;
+        self.space = space;
+        self.minimized = false;
+        Some(prev)
+    }
+
+    pub(crate) fn move_resize(&mut self, rect: RectDto, desktop_cols: u16, desktop_rows: u16) {
+        self.maximized = false;
+        self.snap = None;
+        self.restore_rect = None;
+        self.resize_pty(rect, desktop_cols, desktop_rows);
+    }
+
+    pub(crate) fn apply_snap(
+        &mut self,
+        slot: SnapSlot,
+        z_order: u64,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    ) -> SpaceId {
+        // Keep the original floating rect if moving directly between snap/maximize states.
+        if !self.maximized && self.snap.is_none() {
+            self.restore_rect = Some(self.rect);
+        }
+        self.minimized = false;
+        self.maximized = false;
+        self.snap = Some(slot);
+        self.has_alert = false;
+        self.z_order = z_order;
+        let target = slot.rect(desktop_cols, desktop_rows);
+        self.resize_pty(target, desktop_cols, desktop_rows);
+        self.space
+    }
+
+    pub(crate) fn toggle_maximize_state(
+        &mut self,
+        max_rect: RectDto,
+        z_order: u64,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    ) -> SpaceId {
+        let (default_w, default_h) = RectDto::default_restore_size(desktop_cols, desktop_rows);
+        self.minimized = false;
+        self.has_alert = false;
+        if self.maximized {
+            self.maximized = false;
+            self.snap = None;
+            let target = self.restore_rect.take().unwrap_or(RectDto {
+                x: 4,
+                y: 2,
+                width: default_w,
+                height: default_h,
+            });
+            self.resize_pty(target, desktop_cols, desktop_rows);
+        } else {
+            if self.snap.is_none() {
+                self.restore_rect = Some(self.rect);
+            }
+            self.snap = None;
+            self.maximized = true;
+            self.resize_pty(max_rect, desktop_cols, desktop_rows);
+        }
+        self.z_order = z_order;
+        self.space
+    }
+
+    pub(crate) fn fit_to_desktop(
+        &mut self,
+        max_rect: RectDto,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    ) {
+        let target = if self.maximized {
+            max_rect
+        } else if let Some(slot) = self.snap {
+            slot.rect(desktop_cols, desktop_rows)
+        } else {
+            self.rect
+        };
+        self.resize_pty(target, desktop_cols, desktop_rows);
+    }
+
+    pub(crate) fn send_user_input(&mut self, data: &[u8]) -> bool {
+        if self.exited {
+            return false;
+        }
+        let mut dirtied = false;
+        if self.parser.screen().scrollback() > 0 {
+            self.parser.screen_mut().set_scrollback(0);
+            dirtied = true;
+        }
+        if !self.enqueue_input(data) {
+            dirtied = true;
+        }
+        dirtied
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: i32) {
+        let cur = self.parser.screen().scrollback() as i32;
+        let next = (cur + delta).max(0) as usize;
+        self.parser.screen_mut().set_scrollback(next);
+    }
+
+    pub(crate) fn reset_scroll(&mut self) -> bool {
+        if self.parser.screen().scrollback() == 0 {
+            return false;
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        true
+    }
+
+    pub(crate) fn mark_pty_closed(&mut self) -> bool {
+        let newly_exited = self.check_child_exit();
+        if self.pty_closed_at.is_none() {
+            self.pty_closed_at = Some(Instant::now());
+        }
+        newly_exited
+    }
+
+    pub(crate) fn poll_status(
+        &mut self,
+        is_active_focused: bool,
+        #[cfg(windows)] windows_parents: Option<&std::collections::HashSet<u32>>,
+    ) -> bool {
+        let mut changed = self.check_child_exit();
+        #[cfg(windows)]
+        let busy_changed = match windows_parents {
+            Some(parents) => {
+                let busy = !self.exited && self.probe_foreground_job_with_parents(parents);
+                self.apply_busy_state(busy, is_active_focused)
+            }
+            None => false,
+        };
+        #[cfg(not(windows))]
+        let busy_changed = {
+            let busy = !self.exited && self.probe_foreground_job();
+            self.apply_busy_state(busy, is_active_focused)
+        };
+        if busy_changed {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), raises an
+    /// alert if the bell rang while unfocused, and returns `(metadata_changed, osc52_payloads)`.
+    pub(crate) fn process_output(
+        &mut self,
+        bytes: &[u8],
+        is_active_focused: bool,
+    ) -> (bool, Vec<(String, String)>) {
         self.parser.process(bytes);
         let cb = self.parser.callbacks_mut();
-        let mut title_changed = false;
+        let mut metadata_changed = false;
         if let Some(new_title) = cb.title.take()
             && self.title != new_title
         {
             self.title = new_title;
-            title_changed = true;
+            metadata_changed = true;
         }
         let bell_rung = std::mem::take(&mut cb.bell_rung);
         let clipboard = std::mem::take(&mut cb.pending_clipboard);
         let responses: Vec<Vec<u8>> = std::mem::take(&mut cb.pending_responses);
+        if bell_rung && !is_active_focused && !self.has_alert {
+            self.has_alert = true;
+            metadata_changed = true;
+        }
         for resp in responses {
             let _ = self.enqueue_input(&resp);
         }
-        (bell_rung, title_changed, clipboard)
+        (metadata_changed, clipboard)
     }
 
     pub(crate) fn sync_update_active(&self) -> bool {
@@ -208,7 +415,7 @@ impl ManagedWindow {
 
     /// Applies the newly probed foreground-job state, raising an alert when an unfocused window
     /// transitions from busy to idle. Returns `true` if `busy` or `has_alert` changed.
-    pub(crate) fn apply_busy_state(&mut self, new_busy: bool, is_active_focused: bool) -> bool {
+    fn apply_busy_state(&mut self, new_busy: bool, is_active_focused: bool) -> bool {
         let busy = !self.exited && new_busy;
         let finished_job = self.busy && !busy;
         let state_changed = self.busy != busy;
@@ -221,7 +428,7 @@ impl ManagedWindow {
     }
 
     /// Marks the child exited if `try_wait()` reports a status. Returns `true` if newly exited.
-    pub(crate) fn check_child_exit(&mut self) -> bool {
+    fn check_child_exit(&mut self) -> bool {
         if self.exited {
             return false;
         }
@@ -237,7 +444,7 @@ impl ManagedWindow {
 
     /// True while a foreground job (editor, pager, long command) owns the terminal.
     #[cfg(unix)]
-    pub(crate) fn probe_foreground_job(&mut self) -> bool {
+    fn probe_foreground_job(&mut self) -> bool {
         match (self.master.process_group_leader(), self.child.process_id()) {
             (Some(pgid), Some(shell_pid)) => pgid as u32 != shell_pid,
             _ => false,
@@ -245,7 +452,7 @@ impl ManagedWindow {
     }
 
     #[cfg(windows)]
-    pub(crate) fn probe_foreground_job_with_parents(
+    fn probe_foreground_job_with_parents(
         &self,
         parent_pids: &std::collections::HashSet<u32>,
     ) -> bool {
@@ -255,13 +462,13 @@ impl ManagedWindow {
     }
 
     #[cfg(not(any(unix, windows)))]
-    pub(crate) fn probe_foreground_job(&mut self) -> bool {
+    fn probe_foreground_job(&mut self) -> bool {
         false
     }
 
     /// Enqueues bytes for the dedicated PTY writer thread without blocking the daemon loop.
     /// Returns `false` if the input queue is saturated or the writer thread has closed.
-    pub(crate) fn enqueue_input(&self, data: &[u8]) -> bool {
+    fn enqueue_input(&self, data: &[u8]) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -280,7 +487,11 @@ impl ManagedWindow {
         &mut self,
         force_cells: bool,
         include_cells: bool,
+        is_active_focused: bool,
     ) -> (WindowSnapshot, bool) {
+        if is_active_focused && !self.minimized && self.has_alert {
+            self.has_alert = false;
+        }
         let screen = self.parser.screen();
         let (rows_nz, cols_nz) = screen.size();
         let rows = rows_nz.get();
