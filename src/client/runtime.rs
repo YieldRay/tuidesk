@@ -1,20 +1,104 @@
 //! The client's main event loop, terminal setup/teardown, and IPC send path.
 
-use super::*;
+use crate::client::app::ClientApp;
+use crate::client::dock::layout_dock_items;
+use crate::client::keyboard::{handle_key_event, handle_paste};
+use crate::client::model::ConfirmTarget;
+use crate::client::mouse::handle_mouse_event;
+use crate::client::render::{place_cursor, render_desktop};
+use crate::endpoint::{SessionEndpoint, connect_or_spawn_daemon};
+use crate::protocol::{
+    ClientMessage, ServerMessage, SessionSnapshot, SpaceId, SpaceSnapshot, WindowId,
+    WindowSnapshot, read_frame, write_frame,
+};
+use anyhow::{Context, Result};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind,
+};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
+};
+use crossterm::{cursor, execute};
+use interprocess::local_socket::Stream;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use std::io::{self, Stdout};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Outbound command transport from the client UI to the daemon.
+pub(crate) trait MessageSink {
+    fn send(&self, msg: &ClientMessage) -> Result<()>;
+}
+
+/// Thread-safe socket sender wrapping a local IPC stream.
+pub(crate) struct DaemonSender {
+    stream: Arc<Stream>,
+    write_lock: Mutex<()>,
+}
+
+impl DaemonSender {
+    fn new(stream: Arc<Stream>) -> Self {
+        Self {
+            stream,
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl MessageSink for DaemonSender {
+    fn send(&self, msg: &ClientMessage) -> Result<()> {
+        let _guard = self.write_lock.lock();
+        let mut w: &Stream = self.stream.as_ref();
+        write_frame(&mut w, msg).context("send command to daemon")
+    }
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            cursor::Hide
+        )?;
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout: Stdout = io::stdout();
+        let _ = execute!(
+            stdout,
+            cursor::Show,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        let _ = disable_raw_mode();
+    }
+}
 
 pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     let stream = Arc::new(connect_or_spawn_daemon(endpoint)?);
-    let write_lock = Arc::new(Mutex::new(()));
+    let sender = DaemonSender::new(Arc::clone(&stream));
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 36));
 
-    send_msg(
-        &stream,
-        &write_lock,
-        &ClientMessage::Attach {
-            desktop_cols: cols,
-            desktop_rows: rows,
-        },
-    )?;
+    sender.send(&ClientMessage::Attach {
+        desktop_cols: cols,
+        desktop_rows: rows,
+    })?;
 
     let (msg_tx, msg_rx): (mpsc::Sender<ServerMessage>, Receiver<ServerMessage>) = mpsc::channel();
     let read_stream = Arc::clone(&stream);
@@ -35,7 +119,7 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
             desktop_cols: cols,
             desktop_rows: rows,
             active_space: 1,
-            spaces: vec![crate::protocol::SpaceSnapshot {
+            spaces: vec![SpaceSnapshot {
                 id: 1,
                 name: "1".to_string(),
                 focused_window: None,
@@ -55,17 +139,25 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     let mut needs_redraw = true;
 
     loop {
-        while let Ok(server_msg) = msg_rx.try_recv() {
-            match server_msg {
-                ServerMessage::Snapshot(snap) => {
+        loop {
+            match msg_rx.try_recv() {
+                Ok(ServerMessage::Snapshot(snap)) => {
                     app.apply_snapshot(snap);
                     needs_redraw = true;
                 }
-                ServerMessage::Error(msg) => {
+                Ok(ServerMessage::Error(msg)) => {
                     app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
                     needs_redraw = true;
                 }
-                ServerMessage::ShuttingDown => app.should_detach = true,
+                Ok(ServerMessage::ShuttingDown) => {
+                    app.should_detach = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.should_detach = true;
+                    break;
+                }
             }
         }
 
@@ -93,28 +185,25 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
         if event::poll(Duration::from_millis(10))? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    handle_key_event(&mut app, key, &stream, &write_lock, terminal.size()?)?;
+                    handle_key_event(&mut app, key, &sender, terminal.size()?)?;
                     needs_redraw = true;
                 }
                 Event::Mouse(mouse) => {
                     let sz = terminal.size()?;
                     let area = Rect::new(0, 0, sz.width, sz.height);
-                    if handle_mouse_event(&mut app, mouse, area, &stream, &write_lock)? {
+                    if handle_mouse_event(&mut app, mouse, area, &sender)? {
                         needs_redraw = true;
                     }
                 }
                 Event::Paste(text) => {
-                    handle_paste(&mut app, &text, &stream, &write_lock)?;
+                    handle_paste(&mut app, &text, &sender)?;
+                    needs_redraw = true;
                 }
                 Event::Resize(w, h) => {
-                    send_msg(
-                        &stream,
-                        &write_lock,
-                        &ClientMessage::DesktopResize {
-                            desktop_cols: w,
-                            desktop_rows: h,
-                        },
-                    )?;
+                    sender.send(&ClientMessage::DesktopResize {
+                        desktop_cols: w,
+                        desktop_rows: h,
+                    })?;
                     needs_redraw = true;
                 }
                 _ => {}
@@ -123,19 +212,19 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     }
 
     if app.quit_daemon {
-        send_msg(&stream, &write_lock, &ClientMessage::ShutdownDaemon)?;
+        sender.send(&ClientMessage::ShutdownDaemon)?;
     }
 
     Ok(())
 }
 
-pub(crate) fn draw_frame(
+fn draw_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut ClientApp,
 ) -> Result<()> {
     let mut stdout = io::stdout();
-    // Synchronized update keeps terminals from painting a half-composited frame, which is
-    // what caused the visible flicker while dragging windows.
+    // Synchronized update keeps terminals from painting a half-composited frame, which prevents
+    // visible flicker while dragging windows.
     let _ = execute!(stdout, BeginSynchronizedUpdate);
     terminal.draw(|frame| {
         let area = frame.area();
@@ -144,56 +233,6 @@ pub(crate) fn draw_frame(
         place_cursor(frame, area, app);
     })?;
     let _ = execute!(stdout, EndSynchronizedUpdate);
-    Ok(())
-}
-
-pub(crate) fn send_msg(
-    stream: &Arc<Stream>,
-    write_lock: &Arc<Mutex<()>>,
-    msg: &ClientMessage,
-) -> Result<()> {
-    let _guard = write_lock.lock();
-    let mut w: &Stream = stream.as_ref();
-    write_frame(&mut w, msg).context("send command to daemon")
-}
-
-/// Routes a paste through the active modal state so text never leaks into the shell underneath a
-/// dialog/menu. Only the focused-window route forwards to the PTY; rename prompts accept
-/// single-line text, and every other modal state swallows the paste.
-pub(crate) fn handle_paste(
-    app: &mut ClientApp,
-    text: &str,
-    stream: &Arc<Stream>,
-    write_lock: &Arc<Mutex<()>>,
-) -> Result<()> {
-    match app.key_route() {
-        KeyRoute::Window => {
-            if let Some(win) = app.focused_window() {
-                let data = if win.modes.bracketed_paste {
-                    let mut buf = Vec::with_capacity(text.len() + 12);
-                    buf.extend_from_slice(b"\x1b[200~");
-                    buf.extend_from_slice(text.as_bytes());
-                    buf.extend_from_slice(b"\x1b[201~");
-                    buf
-                } else {
-                    text.as_bytes().to_vec()
-                };
-                send_msg(
-                    stream,
-                    write_lock,
-                    &ClientMessage::PtyInput { id: win.id, data },
-                )?;
-            }
-        }
-        KeyRoute::Rename => {
-            if let Some(prompt) = &mut app.rename {
-                for c in text.chars().filter(|c| !matches!(c, '\n' | '\r' | '\t')) {
-                    prompt.insert(c);
-                }
-            }
-        }
-        KeyRoute::Dialog | KeyRoute::Menu | KeyRoute::Desktop => {}
-    }
     Ok(())
 }
 
@@ -223,14 +262,13 @@ pub(crate) fn request_close_space(
     app: &mut ClientApp,
     id: SpaceId,
     area: Rect,
-    stream: &Arc<Stream>,
-    write_lock: &Arc<Mutex<()>>,
+    sink: &impl MessageSink,
 ) -> Result<()> {
-    let Some(space) = app.snapshot.spaces.iter().find(|space| space.id == id) else {
+    let Some(space) = app.space_by_id(id) else {
         return Ok(());
     };
     if space.window_count == 0 {
-        send_msg(stream, write_lock, &ClientMessage::CloseSpace { id })?;
+        sink.send(&ClientMessage::CloseSpace { id })?;
     } else {
         app.open_close_space_dialog(id, area);
     }
@@ -242,14 +280,13 @@ pub(crate) fn request_close_window(
     app: &mut ClientApp,
     id: WindowId,
     area: Rect,
-    stream: &Arc<Stream>,
-    write_lock: &Arc<Mutex<()>>,
+    sink: &impl MessageSink,
 ) -> Result<()> {
     let needs_confirmation = app.window(id).is_some_and(close_needs_confirmation);
     if needs_confirmation {
         app.open_confirm_dialog(id, area);
     } else {
-        send_msg(stream, write_lock, &ClientMessage::CloseWindow { id })?;
+        sink.send(&ClientMessage::CloseWindow { id })?;
     }
     Ok(())
 }

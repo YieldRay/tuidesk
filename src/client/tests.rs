@@ -1,5 +1,46 @@
-use super::*;
-use crate::protocol::{ShellInfo, TerminalModes};
+use crate::client::app::{ClientApp, neighbouring_space};
+use crate::client::dock::layout_dock_items;
+use crate::client::geometry::compute_resized_rect;
+use crate::client::keyboard::{handle_key_event, handle_paste};
+use crate::client::model::{
+    ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, HintAction, HitRegion, KeyRoute,
+    MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges, button_columns,
+};
+use crate::client::mouse::handle_mouse_event;
+use crate::client::render::{
+    desktop_hint_entries, layout_hint_card, render_dialog, render_menu, render_window,
+};
+use crate::client::runtime::{MessageSink, apply_confirm_target, close_needs_confirmation};
+use crate::client::{TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
+use crate::protocol::{
+    CellColor, CellSnapshot, ClientMessage, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseEncoding,
+    MouseMode, RectDto, SessionSnapshot, ShellInfo, SpaceSnapshot, TerminalModes, WindowId,
+    WindowSnapshot,
+};
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Rect, Size};
+use ratatui::style::{Color, Modifier, Style};
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct MockSink {
+    sent: RefCell<Vec<ClientMessage>>,
+}
+
+impl MockSink {
+    fn take(&self) -> Vec<ClientMessage> {
+        std::mem::take(&mut *self.sent.borrow_mut())
+    }
+}
+
+impl MessageSink for MockSink {
+    fn send(&self, msg: &ClientMessage) -> Result<()> {
+        self.sent.borrow_mut().push(msg.clone());
+        Ok(())
+    }
+}
 
 fn modes() -> TerminalModes {
     TerminalModes {
@@ -10,18 +51,18 @@ fn modes() -> TerminalModes {
         application_keypad: false,
         bracketed_paste: false,
         mouse_mode: MouseMode::None,
-        mouse_encoding: crate::protocol::MouseEncoding::Sgr,
+        mouse_encoding: MouseEncoding::Sgr,
         scrollback: 0,
         scrollback_len: 0,
     }
 }
 
-fn blank_cells(rows: u16, cols: u16) -> Vec<crate::protocol::CellSnapshot> {
+fn blank_cells(rows: u16, cols: u16) -> Vec<CellSnapshot> {
     vec![
-        crate::protocol::CellSnapshot {
+        CellSnapshot {
             text: " ".to_string(),
-            fg: crate::protocol::CellColor::Default,
-            bg: crate::protocol::CellColor::Default,
+            fg: CellColor::Default,
+            bg: CellColor::Default,
             bold: false,
             dim: false,
             italic: false,
@@ -112,10 +153,12 @@ fn hit_test_traffic_lights_and_z_order() {
         app.hit_test(10, 7, area),
         HitRegion::WindowResizeEdge {
             id: 2,
-            left: true,
-            right: false,
-            top: false,
-            bottom: false
+            edges: ResizeEdges {
+                left: true,
+                right: false,
+                top: false,
+                bottom: false,
+            }
         }
     );
     assert_eq!(
@@ -131,10 +174,12 @@ fn hit_test_traffic_lights_and_z_order() {
         app.hit_test(49, 18, area),
         HitRegion::WindowResizeEdge {
             id: 2,
-            left: false,
-            right: true,
-            top: false,
-            bottom: true
+            edges: ResizeEdges {
+                left: false,
+                right: true,
+                top: false,
+                bottom: true,
+            }
         }
     );
 
@@ -166,11 +211,35 @@ fn resize_respects_minimum_dimensions_and_dock() {
         width: 30,
         height: 12,
     };
-    let shrunk = compute_resized_rect(orig, -50, -50, false, true, false, true, 100, 30);
-    assert_eq!(shrunk.width, MIN_WIN_W);
-    assert_eq!(shrunk.height, MIN_WIN_H);
+    let shrunk = compute_resized_rect(
+        orig,
+        -50,
+        -50,
+        ResizeEdges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        },
+        100,
+        30,
+    );
+    assert_eq!(shrunk.width, MIN_WINDOW_WIDTH);
+    assert_eq!(shrunk.height, MIN_WINDOW_HEIGHT);
 
-    let expanded = compute_resized_rect(orig, 200, 200, false, true, false, true, 100, 30);
+    let expanded = compute_resized_rect(
+        orig,
+        200,
+        200,
+        ResizeEdges {
+            left: false,
+            right: true,
+            top: false,
+            bottom: true,
+        },
+        100,
+        30,
+    );
     assert_eq!(expanded.x + expanded.width, 100);
     assert_eq!(expanded.y + expanded.height, 29); // 30 - DOCK_HEIGHT(1)
 }
@@ -654,7 +723,7 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         1,
         false,
     );
-    lower.title = "~/expr/windows".to_string();
+    lower.title = "~/projects/demo".to_string();
     lower.rows = 26;
     lower.cols = 74;
     lower.cells = blank_cells(26, 74);
@@ -670,7 +739,7 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         2,
         false,
     );
-    upper.title = "~/expr/windows".to_string();
+    upper.title = "~/projects/demo".to_string();
     upper.rows = 26;
     upper.cols = 74;
     upper.cells = blank_cells(26, 74);
@@ -900,14 +969,14 @@ fn confirm_dialog_is_modal_and_reports_its_actions() {
     assert!(dialog.contains(dialog.x + 2, dialog.y + 2));
 
     let cancel_row = dialog.item_row(ConfirmDialog::CANCEL);
-    let close_row = dialog.item_row(ConfirmDialog::CLOSE);
+    let close_row = dialog.item_row(ConfirmDialog::CONFIRM);
     assert_eq!(
         dialog.action_at(dialog.x + 2, cancel_row),
         Some(ConfirmDialog::CANCEL)
     );
     assert_eq!(
         dialog.action_at(dialog.x + 2, close_row),
-        Some(ConfirmDialog::CLOSE)
+        Some(ConfirmDialog::CONFIRM)
     );
     assert_eq!(dialog.action_at(0, 0), None);
 }
@@ -1001,8 +1070,8 @@ fn closing_a_non_empty_space_asks_first() {
     assert!(dialog.line_one.contains('3'));
     assert_eq!(dialog.selected, ConfirmDialog::CANCEL);
     assert_eq!(
-        dialog.action_at(dialog.x + 2, dialog.item_row(ConfirmDialog::CLOSE)),
-        Some(ConfirmDialog::CLOSE)
+        dialog.action_at(dialog.x + 2, dialog.item_row(ConfirmDialog::CONFIRM)),
+        Some(ConfirmDialog::CONFIRM)
     );
 
     // The dialog disappears once the space is gone.
@@ -1262,28 +1331,35 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
 
 #[test]
 fn paste_is_routed_by_modal_state_not_just_window_focus() {
-    use std::sync::mpsc as smpsc;
-    // Build a dummy stream pair via the real socket type is heavy; instead assert the routing
-    // decision logic directly through key_route + prompt mutation using a helper.
+    let sink = MockSink::default();
     let mut app = ClientApp::new(two_space_snapshot());
-    // Focused window route:
-    assert_eq!(app.key_route(), KeyRoute::Window);
-    // Open the rename prompt over the focused window.
+
+    // Focused window receives paste directly.
+    handle_paste(&mut app, "hello", &sink).unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::PtyInput {
+            id: 1,
+            data: b"hello".to_vec(),
+        }]
+    );
+
+    // Rename prompt captures single-line paste and swallows control characters without leaking to PTY.
     app.open_rename_prompt(1);
-    assert_eq!(app.key_route(), KeyRoute::Rename);
-    let before = app.rename.as_ref().unwrap().buffer.clone();
-    // Simulate the rename branch of paste handling (no PTY involved).
-    if let Some(prompt) = &mut app.rename {
-        for c in "BUILD".chars().filter(|c| !matches!(c, '\n' | '\r' | '\t')) {
-            prompt.insert(c);
-        }
-    }
-    assert!(app.rename.as_ref().unwrap().buffer.len() > before.len());
-    let _ = smpsc::channel::<u8>();
+    handle_paste(&mut app, "BUILD\n\x07", &sink).unwrap();
+    assert!(sink.take().is_empty());
+    assert!(app.rename.as_ref().unwrap().buffer.ends_with("BUILD"));
+
+    // Confirmation dialog swallows paste completely.
+    app.rename = None;
+    app.open_quit_dialog(Rect::new(0, 0, 120, 36));
+    handle_paste(&mut app, "rm -rf", &sink).unwrap();
+    assert!(sink.take().is_empty());
 }
 
 #[test]
 fn alt_space_opens_the_menu_on_desktop_route() {
+    let sink = MockSink::default();
     let mut app = ClientApp::new({
         let mut s = sample_snapshot(vec![sample_window(
             1,
@@ -1296,31 +1372,293 @@ fn alt_space_opens_the_menu_on_desktop_route() {
             1,
             false,
         )]);
-        s.spaces[0].focused_window = None; // desktop focused
+        s.spaces[0].focused_window = None;
         s
     });
     assert_eq!(app.key_route(), KeyRoute::Desktop);
-    let area = Rect::new(0, 0, 120, 36);
-    // Reproduce the desktop Alt+Space branch.
-    if true {
-        app.open_main_menu(area);
-    }
+
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT),
+        &sink,
+        Size::new(120, 36),
+    )
+    .unwrap();
     assert!(app.menu.is_some());
     assert_eq!(app.key_route(), KeyRoute::Menu);
+    assert!(sink.take().is_empty());
 }
 
 #[test]
 fn rename_prompt_accepts_shifted_uppercase_characters() {
+    let sink = MockSink::default();
     let mut app = ClientApp::new(two_space_snapshot());
     app.open_rename_prompt(1);
-    // The modifier predicate used by handle_key_event for the rename route:
-    let shift_ok = !KeyModifiers::SHIFT
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    assert!(shift_ok, "SHIFT alone must be accepted for text input");
-    if let Some(prompt) = &mut app.rename {
-        for c in "BUILD".chars() {
-            prompt.insert(c);
-        }
+    for ch in "BUILD".chars() {
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT),
+            &sink,
+            Size::new(120, 36),
+        )
+        .unwrap();
     }
     assert!(app.rename.as_ref().unwrap().buffer.ends_with("BUILD"));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &sink,
+        Size::new(120, 36),
+    )
+    .unwrap();
+    assert!(app.rename.is_none());
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::RenameSpace {
+            id: 1,
+            name: "1BUILD".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn menu_separators_occupy_their_own_rows_and_align_with_hit_testing() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut app = ClientApp::new(sample_snapshot(vec![sample_window(
+        1,
+        RectDto {
+            x: 4,
+            y: 2,
+            width: 40,
+            height: 12,
+        },
+        1,
+        false,
+    )]));
+    app.open_title_menu(1, area, (10, 2));
+    let menu = app.menu.as_ref().unwrap();
+    // Title menu has no headers, so the separator before Close gets its own row:
+    // Hide (0), Maximize (1), [sep], Close (2) => 4 content rows + 2 border rows = 6.
+    assert_eq!(menu.height(), 6);
+    let hide_y = menu.visible_row_y(0).unwrap();
+    let max_y = menu.visible_row_y(1).unwrap();
+    let close_y = menu.visible_row_y(2).unwrap();
+    assert_eq!(max_y, hide_y + 1);
+    assert_eq!(close_y, max_y + 2, "separator occupies a dedicated row");
+
+    let sep_y = max_y + 1;
+    assert_eq!(menu.item_at(menu.x + 2, sep_y), None);
+    assert_eq!(menu.action_at(menu.x + 2, sep_y), None);
+    assert_eq!(
+        menu.action_at(menu.x + 2, close_y),
+        Some(MenuAction::CloseWindow(1))
+    );
+
+    let mut buf = Buffer::empty(area);
+    render_menu(&mut buf, area, menu, None);
+    // Separator line renders cleanly without overwriting adjacent labels.
+    assert_eq!(buf[(menu.x + 2, sep_y)].symbol(), "─");
+    let close_row: String = (menu.x + 1..menu.x + menu.width - 1)
+        .map(|x| buf[(x, close_y)].symbol().to_string())
+        .collect();
+    assert!(close_row.contains("Close"), "got: {close_row:?}");
+    let max_row: String = (menu.x + 1..menu.x + menu.width - 1)
+        .map(|x| buf[(x, max_y)].symbol().to_string())
+        .collect();
+    assert!(max_row.contains("Maximize"), "got: {max_row:?}");
+}
+
+#[test]
+fn menus_with_headers_omit_separators() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut app = ClientApp::new(two_space_snapshot());
+
+    app.open_main_menu(area);
+    let main_menu = app.menu.as_ref().unwrap();
+    assert!(
+        !main_menu.rows().contains(&MenuRow::Separator),
+        "main menu already has headers and must not insert separator lines"
+    );
+
+    app.open_pill_menu(1, area, 10);
+    let pill_menu = app.menu.as_ref().unwrap();
+    assert!(
+        !pill_menu.rows().contains(&MenuRow::Separator),
+        "pill menu already has headers and must not insert separator lines"
+    );
+
+    app.open_space_menu(1, area, 10);
+    let space_menu = app.menu.as_ref().unwrap();
+    assert!(
+        !space_menu.rows().contains(&MenuRow::Separator),
+        "space menu already has headers and must not insert separator lines"
+    );
+}
+
+#[test]
+fn compact_screen_menu_scrolls_with_keyboard_and_mouse_wheel() {
+    let compact = Rect::new(0, 0, 80, 10); // 9 desktop rows -> max 7 visible menu body rows
+    let compact_size = Size::new(compact.width, compact.height);
+    let sink = MockSink::default();
+    let mut app = ClientApp::new(two_space_snapshot());
+    app.open_main_menu(compact);
+
+    let menu = app.menu.as_ref().unwrap();
+    assert_eq!(menu.height(), 9);
+    assert_eq!(menu.scroll_offset, 0);
+    assert!(!menu.can_scroll_up());
+    assert!(menu.can_scroll_down());
+
+    // Top render shows down indicator and no up indicator.
+    let mut buf = Buffer::empty(compact);
+    render_menu(&mut buf, compact, menu, None);
+    let ind_x = menu.x + menu.width - 3;
+    assert_ne!(buf[(ind_x, menu.y)].symbol(), "▲");
+    assert_eq!(buf[(ind_x, menu.y + menu.height() - 1)].symbol(), "▼");
+
+    // Mouse wheel down scrolls the viewport and shifts hit-testing accordingly.
+    let top_before = menu.item_at(menu.x + 2, menu.y + 1);
+    let scroll_down = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: menu.x + 2,
+        row: menu.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, scroll_down, compact, &sink).unwrap();
+    let menu = app.menu.as_ref().unwrap();
+    assert_eq!(menu.scroll_offset, 1);
+    assert!(menu.can_scroll_up());
+    assert_ne!(menu.item_at(menu.x + 2, menu.y + 1), top_before);
+
+    // Pressing End jumps to the last actionable item (QuitAll) and scrolls it into view.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        &sink,
+        compact_size,
+    )
+    .unwrap();
+    let menu = app.menu.as_ref().unwrap();
+    let last_idx = menu.selected.expect("last item selected");
+    assert_eq!(menu.items[last_idx].action, Some(MenuAction::QuitAll));
+    assert!(
+        menu.visible_row_y(last_idx).is_some(),
+        "selected last item must be visible inside the scrolled viewport"
+    );
+    assert!(!menu.can_scroll_down());
+
+    // Rendered scrolled view includes the Quit item and the up scroll indicator.
+    let mut scrolled_buf = Buffer::empty(compact);
+    render_menu(&mut scrolled_buf, compact, menu, None);
+    let quit_y = menu.visible_row_y(last_idx).unwrap();
+    let quit_row: String = (menu.x + 1..menu.x + menu.width - 1)
+        .map(|x| scrolled_buf[(x, quit_y)].symbol().to_string())
+        .collect();
+    assert!(quit_row.contains("Quit"), "got: {quit_row:?}");
+    assert_eq!(scrolled_buf[(ind_x, menu.y)].symbol(), "▲");
+    assert_ne!(
+        scrolled_buf[(ind_x, menu.y + menu.height() - 1)].symbol(),
+        "▼"
+    );
+}
+
+#[test]
+fn wide_unicode_titles_align_title_caps_and_dock_bounds() {
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 10,
+        },
+        1,
+        false,
+    );
+    win.title = "终端窗口".to_string(); // 4 chars, 8 display columns
+    win.rows = 8;
+    win.cols = 38;
+    win.cells = blank_cells(8, 38);
+
+    let area = Rect::new(0, 0, 80, 20);
+    let mut buf = Buffer::empty(area);
+    render_window(&mut buf, area, &win, win.rect, true, None, ButtonStyle::Mac);
+
+    // Title pill right cap must sit at col 37 (width 40 - 3) with no overlap or gap.
+    assert_eq!(buf[(37, 0)].symbol(), TITLE_CAP_RIGHT.to_string());
+    // Body is " 终端窗口 " => 1 + 8 + 1 = 10 columns, so left cap sits at 37 - 10 - 1 = 26.
+    assert_eq!(buf[(26, 0)].symbol(), TITLE_CAP_LEFT.to_string());
+
+    // Dock pill width must match terminal display width, not scalar char count.
+    let snap = sample_snapshot(vec![win]);
+    let dock = layout_dock_items(&snap, area);
+    let win_item = dock
+        .iter()
+        .find(|i| i.action == DockItemAction::Window(1))
+        .unwrap();
+    assert_eq!(win_item.width, 10);
+}
+
+#[test]
+fn resize_clamp_handles_tiny_desktop_without_panicking() {
+    let orig = RectDto {
+        x: 5,
+        y: 3,
+        width: 30,
+        height: 12,
+    };
+    let resized = compute_resized_rect(
+        orig,
+        -10,
+        -10,
+        ResizeEdges {
+            left: true,
+            right: false,
+            top: true,
+            bottom: false,
+        },
+        15,
+        4,
+    );
+    assert_eq!(resized.width, MIN_WINDOW_WIDTH);
+    assert_eq!(resized.height, MIN_WINDOW_HEIGHT);
+}
+
+#[test]
+fn cached_cells_are_not_reused_when_window_dimensions_change() {
+    let mut win_v1 = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 10,
+        },
+        1,
+        false,
+    );
+    win_v1.rows = 8;
+    win_v1.cols = 28;
+    win_v1.cells = blank_cells(8, 28);
+    let mut app = ClientApp::new(sample_snapshot(vec![win_v1]));
+
+    let mut win_v2 = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 12,
+        },
+        1,
+        false,
+    );
+    win_v2.rows = 10;
+    win_v2.cols = 38;
+    win_v2.cells = Vec::new();
+    app.apply_snapshot(sample_snapshot(vec![win_v2]));
+    assert!(
+        app.snapshot.windows[0].cells.is_empty(),
+        "stale cells with mismatched grid dimensions must not be reused"
+    );
 }

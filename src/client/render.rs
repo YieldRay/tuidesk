@@ -1,13 +1,89 @@
 //! Drawing of the desktop, windows, dock, and modal overlays onto a `ratatui` buffer.
 
-use super::*;
+use crate::client::app::ClientApp;
+use crate::client::dock::{dock_label, has_duplicate_titles, space_chip_label};
+use crate::client::model::{
+    ButtonStyle, ConfirmDialog, DockItemAction, HintAction, HintCard, HintRow, MenuRow, MenuState,
+    NATIVE_BUTTON_STYLE, RenamePrompt, button_columns,
+};
+use crate::client::text::{display_width, truncate_display_width};
+use crate::client::{ACCENT, CHROME_TOP, DOCK_MENU_LABEL, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
+use crate::protocol::{CellColor, DOCK_HEIGHT, RectDto, WindowSnapshot};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+/// Draws a rounded `╭─╮│╰─╯` border over `(x..right, y..bottom)`, resetting cells first
+/// so chrome never inherits attributes from occluded content.
+fn draw_rounded_box(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    right: u16,
+    bottom: u16,
+    border_style: Style,
+    clear_interior: bool,
+) {
+    if right <= x + 1 || bottom <= y + 1 {
+        return;
+    }
+    if clear_interior {
+        for cy in y..bottom {
+            for cx in x..right {
+                if let Some(c) = buf.cell_mut((cx, cy)) {
+                    c.reset();
+                }
+            }
+        }
+    }
+    for cx in x.saturating_add(1)..right.saturating_sub(1) {
+        if let Some(c) = buf.cell_mut((cx, y)) {
+            c.reset();
+            c.set_symbol("─").set_style(border_style);
+        }
+        if let Some(c) = buf.cell_mut((cx, bottom.saturating_sub(1))) {
+            c.reset();
+            c.set_symbol("─").set_style(border_style);
+        }
+    }
+    for cy in y.saturating_add(1)..bottom.saturating_sub(1) {
+        if let Some(c) = buf.cell_mut((x, cy)) {
+            c.reset();
+            c.set_symbol("│").set_style(border_style);
+        }
+        if let Some(c) = buf.cell_mut((right.saturating_sub(1), cy)) {
+            c.reset();
+            c.set_symbol("│").set_style(border_style);
+        }
+    }
+    for (cx, cy, sym) in [
+        (x, y, "╭"),
+        (right.saturating_sub(1), y, "╮"),
+        (x, bottom.saturating_sub(1), "╰"),
+        (right.saturating_sub(1), bottom.saturating_sub(1), "╯"),
+    ] {
+        if let Some(c) = buf.cell_mut((cx, cy)) {
+            c.reset();
+            c.set_symbol(sym).set_style(border_style);
+        }
+    }
+}
+
+fn fill_row(buf: &mut Buffer, x_start: u16, x_end: u16, y: u16, symbol: &str, style: Style) {
+    for cx in x_start..x_end {
+        if let Some(c) = buf.cell_mut((cx, y)) {
+            c.reset();
+            c.set_symbol(symbol).set_style(style);
+        }
+    }
+}
 
 pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     // The desktop is intentionally unpainted: cells keep the host terminal's own
     // background instead of tinting it with a wallpaper colour.
     let visible = app.visible_space_windows();
-
     let no_visible_windows = visible.is_empty();
+
     for win in visible {
         let is_focused = app.snapshot.focused_window() == Some(win.id);
         let rect = app.effective_rect(win);
@@ -74,21 +150,21 @@ pub(crate) fn layout_hint_card(
     multiple_spaces: bool,
     area: Rect,
 ) -> Option<HintCard> {
-    pub(crate) const FOOTER: &str = "Right-click the desktop for the menu";
+    const FOOTER: &str = "Right-click the desktop for the menu";
     let entries = desktop_hint_entries(no_windows, multiple_spaces);
 
     let key_width = entries
         .iter()
-        .map(|(key, _, _)| key.chars().count())
+        .map(|(key, _, _)| display_width(key))
         .max()
-        .unwrap_or(0) as u16;
+        .unwrap_or(0);
     let text_width = entries
         .iter()
-        .map(|(_, label, _)| label.chars().count())
+        .map(|(_, label, _)| display_width(label))
         .max()
-        .unwrap_or(0) as u16;
+        .unwrap_or(0);
     let width = (key_width + text_width + 8)
-        .max(FOOTER.chars().count() as u16 + 4)
+        .max(display_width(FOOTER) + 4)
         .max(30)
         .min(area.width.saturating_sub(2));
     let height = entries.len() as u16 + 6;
@@ -97,8 +173,8 @@ pub(crate) fn layout_hint_card(
         return None;
     }
 
-    let x = (area.width.saturating_sub(width)) / 2;
-    let y = (desktop_h.saturating_sub(height)) / 2;
+    let x = area.width.saturating_sub(width) / 2;
+    let y = desktop_h.saturating_sub(height) / 2;
     Some(HintCard {
         x,
         y,
@@ -120,74 +196,34 @@ pub(crate) fn layout_hint_card(
 }
 
 pub(crate) fn render_desktop_hint(buf: &mut Buffer, card: &HintCard, hover: Option<(u16, u16)>) {
-    let HintCard {
-        x,
-        y,
-        width,
-        height,
-        footer,
-        key_width,
-        rows,
-    } = card;
-    let (x, y, width, height, key_width) = (*x, *y, *width, *height, *key_width);
-    let right = x + width;
-    let bottom = y + height;
+    let right = card.x + card.width;
+    let bottom = card.y + card.height;
     let border_style = Style::default().add_modifier(Modifier::DIM);
-
-    for cx in x.saturating_add(1)..right.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((cx, y)) {
-            c.reset();
-            c.set_symbol("─").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((cx, bottom.saturating_sub(1))) {
-            c.reset();
-            c.set_symbol("─").set_style(border_style);
-        }
-    }
-    for cy in y.saturating_add(1)..bottom.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, cy)) {
-            c.reset();
-            c.set_symbol("│").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((right.saturating_sub(1), cy)) {
-            c.reset();
-            c.set_symbol("│").set_style(border_style);
-        }
-    }
-    for (cx, cy, sym) in [
-        (x, y, "╭"),
-        (right.saturating_sub(1), y, "╮"),
-        (x, bottom.saturating_sub(1), "╰"),
-        (right.saturating_sub(1), bottom.saturating_sub(1), "╯"),
-    ] {
-        if let Some(c) = buf.cell_mut((cx, cy)) {
-            c.reset();
-            c.set_symbol(sym).set_style(border_style);
-        }
-    }
+    draw_rounded_box(buf, card.x, card.y, right, bottom, border_style, false);
 
     buf.set_string(
-        x + 2,
-        y + 1,
+        card.x + 2,
+        card.y + 1,
         "Desktop",
         Style::default().add_modifier(Modifier::BOLD),
     );
 
-    for row_def in rows {
+    for row_def in &card.rows {
         let row = row_def.y;
         if row >= bottom.saturating_sub(2) {
             break;
         }
         let hovered =
-            hover.is_some_and(|(hx, hy)| hy == row && hx > x && hx < right.saturating_sub(1));
+            hover.is_some_and(|(hx, hy)| hy == row && hx > card.x && hx < right.saturating_sub(1));
         if hovered {
-            for cx in x.saturating_add(1)..right.saturating_sub(1) {
-                if let Some(c) = buf.cell_mut((cx, row)) {
-                    c.reset();
-                    c.set_symbol(" ")
-                        .set_style(Style::default().add_modifier(Modifier::REVERSED));
-                }
-            }
+            fill_row(
+                buf,
+                card.x.saturating_add(1),
+                right.saturating_sub(1),
+                row,
+                " ",
+                Style::default().add_modifier(Modifier::REVERSED),
+            );
         }
         let key_style = if hovered {
             Style::default()
@@ -201,18 +237,20 @@ pub(crate) fn render_desktop_hint(buf: &mut Buffer, card: &HintCard, hover: Opti
         } else {
             Style::default().add_modifier(Modifier::DIM)
         };
-        buf.set_string(x + 2, row, row_def.key, key_style);
-        buf.set_string(x + 2 + key_width + 2, row, row_def.label, label_style);
+        buf.set_string(card.x + 2, row, row_def.key, key_style);
+        buf.set_string(
+            card.x + 2 + card.key_width + 2,
+            row,
+            row_def.label,
+            label_style,
+        );
     }
 
     let footer_row = bottom.saturating_sub(2);
     buf.set_string(
-        x + 2,
+        card.x + 2,
         footer_row,
-        footer
-            .chars()
-            .take(width.saturating_sub(4) as usize)
-            .collect::<String>(),
+        truncate_display_width(card.footer, card.width.saturating_sub(4) as usize),
         Style::default().add_modifier(Modifier::DIM),
     );
 }
@@ -245,104 +283,77 @@ pub(crate) fn render_window(
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
+    draw_rounded_box(buf, rect.x, rect.y, right, bottom, border_style, true);
 
-    // Body: blank cells occlude whatever is behind the window while keeping the
-    // terminal's configured background colour.
-    for y in rect.y.saturating_add(1)..bottom.saturating_sub(1) {
-        for x in rect.x.saturating_add(1)..right.saturating_sub(1) {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.reset();
-            }
-        }
-    }
+    render_window_controls(buf, win, rect, focused, hover, style);
+    render_window_title_pill(buf, win, rect, right, width, focused, style);
+    render_window_cells(buf, win, rect, width, height);
+}
 
-    // Single-row frame: the top border carries the traffic lights and the title pill.
-    // Reset every chrome cell first so it never inherits attributes from the window it occludes
-    // (`set_style` merges with the existing cell otherwise).
-    for x in rect.x.saturating_add(1)..right.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, rect.y)) {
-            c.reset();
-            c.set_symbol("─").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((x, bottom.saturating_sub(1))) {
-            c.reset();
-            c.set_symbol("─").set_style(border_style);
-        }
-    }
-    for y in rect.y.saturating_add(1)..bottom.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((rect.x, y)) {
-            c.reset();
-            c.set_symbol("│").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((right.saturating_sub(1), y)) {
-            c.reset();
-            c.set_symbol("│").set_style(border_style);
-        }
-    }
-    for (x, y, sym) in [
-        (rect.x, rect.y, "╭"),
-        (right.saturating_sub(1), rect.y, "╮"),
-        (rect.x, bottom.saturating_sub(1), "╰"),
-        (right.saturating_sub(1), bottom.saturating_sub(1), "╯"),
-    ] {
-        if let Some(c) = buf.cell_mut((x, y)) {
-            c.reset();
-            c.set_symbol(sym).set_style(border_style);
-        }
-    }
-
-    // Window controls embedded in the border. Placement and glyphs follow the host
-    // platform; colours come from the terminal palette so both themes stay readable.
-    if let Some((min_col, max_col, close_col)) = button_columns(rect, style) {
-        let dim = if focused {
-            Modifier::empty()
-        } else {
-            Modifier::DIM
-        };
-        let hovered_at = |column: u16| hover == Some((column, rect.y));
-        match style {
-            ButtonStyle::Mac => {
-                let (close_sym, min_sym, max_sym) = (
-                    if hovered_at(close_col) { "⊗" } else { "●" },
-                    if hovered_at(min_col) { "⊖" } else { "●" },
-                    if hovered_at(max_col) { "⊕" } else { "●" },
-                );
-                for (x, sym, color) in [
-                    (close_col, close_sym, Color::Red),
-                    (min_col, min_sym, Color::Yellow),
-                    (max_col, max_sym, Color::Green),
-                ] {
-                    if let Some(c) = buf.cell_mut((x, rect.y)) {
-                        c.reset();
-                        c.set_symbol(sym)
-                            .set_style(Style::default().fg(color).add_modifier(dim));
-                    }
+fn render_window_controls(
+    buf: &mut Buffer,
+    win: &WindowSnapshot,
+    rect: RectDto,
+    focused: bool,
+    hover: Option<(u16, u16)>,
+    style: ButtonStyle,
+) {
+    let Some((min_col, max_col, close_col)) = button_columns(rect, style) else {
+        return;
+    };
+    let dim = if focused {
+        Modifier::empty()
+    } else {
+        Modifier::DIM
+    };
+    let hovered_at = |column: u16| hover == Some((column, rect.y));
+    match style {
+        ButtonStyle::Mac => {
+            let (close_sym, min_sym, max_sym) = (
+                if hovered_at(close_col) { "⊗" } else { "●" },
+                if hovered_at(min_col) { "⊖" } else { "●" },
+                if hovered_at(max_col) { "⊕" } else { "●" },
+            );
+            for (x, sym, color) in [
+                (close_col, close_sym, Color::Red),
+                (min_col, min_sym, Color::Yellow),
+                (max_col, max_sym, Color::Green),
+            ] {
+                if let Some(c) = buf.cell_mut((x, rect.y)) {
+                    c.reset();
+                    c.set_symbol(sym)
+                        .set_style(Style::default().fg(color).add_modifier(dim));
                 }
             }
-            ButtonStyle::Windows => {
-                let max_sym = if win.maximized { "❐" } else { "□" };
-                for (x, sym, base) in [
-                    (min_col, "-", Style::default()),
-                    (max_col, max_sym, Style::default()),
-                    (close_col, "✕", Style::default()),
-                ] {
-                    let style = if hovered_at(x) {
-                        base.add_modifier(Modifier::REVERSED)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        base.add_modifier(dim)
-                    };
-                    if let Some(c) = buf.cell_mut((x, rect.y)) {
-                        c.reset();
-                        c.set_symbol(sym).set_style(style);
-                    }
+        }
+        ButtonStyle::Windows => {
+            let max_sym = if win.maximized { "❐" } else { "□" };
+            for (x, sym) in [(min_col, "-"), (max_col, max_sym), (close_col, "✕")] {
+                let cell_style = if hovered_at(x) {
+                    Style::default()
+                        .add_modifier(Modifier::REVERSED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(dim)
+                };
+                if let Some(c) = buf.cell_mut((x, rect.y)) {
+                    c.reset();
+                    c.set_symbol(sym).set_style(cell_style);
                 }
             }
         }
     }
+}
 
-    // Title pill interrupting the border. The caps merge with a reversed interior,
-    // producing a filled capsule in the terminal's own foreground/background pair.
+fn render_window_title_pill(
+    buf: &mut Buffer,
+    win: &WindowSnapshot,
+    rect: RectDto,
+    right: u16,
+    width: u16,
+    focused: bool,
+    style: ButtonStyle,
+) {
     let pill_left = rect.x
         + match style {
             ButtonStyle::Mac if width >= 12 => 8,
@@ -352,52 +363,60 @@ pub(crate) fn render_window(
         ButtonStyle::Windows if width >= 12 => right.saturating_sub(8),
         _ => right.saturating_sub(2),
     };
-    if pill_right > pill_left + 7 {
-        let available = pill_right - pill_left;
-        let title = truncate_chars(&win.title, available.saturating_sub(4) as usize);
-        let body = format!(" {title} ");
-        let body_len = body.chars().count() as u16;
-        let total = body_len + 2;
-        // The title hugs the side opposite the controls.
-        let pill_x = match style {
-            ButtonStyle::Mac => pill_right.saturating_sub(total).max(pill_left),
-            ButtonStyle::Windows => pill_left,
-        };
-
-        let cap_style = if focused {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().add_modifier(Modifier::DIM)
-        };
-        if let Some(c) = buf.cell_mut((pill_x, rect.y)) {
-            c.reset();
-            c.set_symbol(&TITLE_CAP_LEFT.to_string())
-                .set_style(cap_style);
-        }
-        let body_style = if focused {
-            Style::default()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::DIM)
-        };
-        // Reset the title body cells so the reversed pill never inherits attributes from below.
-        for i in 0..body_len {
-            if let Some(c) = buf.cell_mut((pill_x + 1 + i, rect.y)) {
-                c.reset();
-            }
-        }
-        buf.set_string(pill_x + 1, rect.y, &body, body_style);
-        if let Some(c) = buf.cell_mut((pill_x + 1 + body_len, rect.y)) {
-            c.reset();
-            c.set_symbol(&TITLE_CAP_RIGHT.to_string())
-                .set_style(cap_style);
-        }
+    if pill_right <= pill_left + 7 {
+        return;
     }
 
-    // Terminal grid.
+    let available = pill_right - pill_left;
+    let title = truncate_display_width(&win.title, available.saturating_sub(4) as usize);
+    let body = format!(" {title} ");
+    let body_len = display_width(&body);
+    let total = body_len + 2;
+    let pill_x = match style {
+        ButtonStyle::Mac => pill_right.saturating_sub(total).max(pill_left),
+        ButtonStyle::Windows => pill_left,
+    };
+
+    let cap_style = if focused {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::DIM)
+    };
+    if let Some(c) = buf.cell_mut((pill_x, rect.y)) {
+        c.reset();
+        c.set_symbol(&TITLE_CAP_LEFT.to_string())
+            .set_style(cap_style);
+    }
+
+    let body_style = if focused {
+        Style::default()
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::DIM)
+    };
+    for i in 0..body_len {
+        if let Some(c) = buf.cell_mut((pill_x + 1 + i, rect.y)) {
+            c.reset();
+        }
+    }
+    buf.set_string(pill_x + 1, rect.y, &body, body_style);
+    if let Some(c) = buf.cell_mut((pill_x + 1 + body_len, rect.y)) {
+        c.reset();
+        c.set_symbol(&TITLE_CAP_RIGHT.to_string())
+            .set_style(cap_style);
+    }
+}
+
+fn render_window_cells(
+    buf: &mut Buffer,
+    win: &WindowSnapshot,
+    rect: RectDto,
+    width: u16,
+    height: u16,
+) {
     let inner_w = width.saturating_sub(2);
     let inner_h = height.saturating_sub(CHROME_TOP + 1);
     let copy_rows = inner_h.min(win.rows);
@@ -420,7 +439,6 @@ pub(crate) fn render_window(
 
             let fg = map_cell_color(src.fg);
             let bg = map_cell_color(src.bg);
-
             let mut modifier = Modifier::empty();
             if src.bold {
                 modifier |= Modifier::BOLD;
@@ -482,7 +500,7 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
                 },
             ),
             DockItemAction::Space(id) => {
-                let Some(space) = app.snapshot.spaces.iter().find(|s| s.id == id) else {
+                let Some(space) = app.space_by_id(id) else {
                     continue;
                 };
                 let active = app.snapshot.active_space == id;
@@ -510,7 +528,7 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
                 },
             ),
             DockItemAction::Window(id) => {
-                let Some(win) = app.snapshot.windows.iter().find(|w| w.id == id) else {
+                let Some(win) = app.window(id) else {
                     continue;
                 };
                 let focused = app.snapshot.focused_window() == Some(id) && !win.minimized;
@@ -535,8 +553,8 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     }
 
     if let Some((notice, _)) = &app.status_notice {
-        let text: String = truncate_chars(notice, area.width.saturating_sub(4) as usize);
-        let width = text.chars().count() as u16;
+        let text = truncate_display_width(notice, area.width.saturating_sub(4) as usize);
+        let width = display_width(&text);
         let x = area.width.saturating_sub(width + 2);
         buf.set_string(
             x,
@@ -547,7 +565,9 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     }
 
     if let Some(menu) = &app.menu {
-        render_menu(buf, area, menu, app.hover_point);
+        let mut fitted = menu.clone();
+        fitted.relayout(area);
+        render_menu(buf, area, &fitted, app.hover_point);
     }
 }
 
@@ -564,48 +584,11 @@ pub(crate) fn render_dialog(
         return;
     }
 
-    // Like the windows, the dialog keeps the terminal's own background and only
-    // draws chrome, so no fixed theme is required.
-    for y in dialog.y..bottom {
-        for x in dialog.x..right {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.reset();
-            }
-        }
-    }
-
     let border_style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
-    for x in dialog.x.saturating_add(1)..right.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, dialog.y)) {
-            c.set_symbol("─").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((x, bottom.saturating_sub(1))) {
-            c.set_symbol("─").set_style(border_style);
-        }
-    }
-    for y in dialog.y.saturating_add(1)..bottom.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((dialog.x, y)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((right.saturating_sub(1), y)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-    }
-    for (x, y, sym) in [
-        (dialog.x, dialog.y, "╭"),
-        (right.saturating_sub(1), dialog.y, "╮"),
-        (dialog.x, bottom.saturating_sub(1), "╰"),
-        (right.saturating_sub(1), bottom.saturating_sub(1), "╯"),
-    ] {
-        if let Some(c) = buf.cell_mut((x, y)) {
-            c.set_symbol(sym).set_style(border_style);
-        }
-    }
+    draw_rounded_box(buf, dialog.x, dialog.y, right, bottom, border_style, true);
 
     let inner_x = dialog.x + 2;
     let inner_w = right.saturating_sub(dialog.x + 4) as usize;
-    // Every body row is bounds-checked against the dialog bottom so a shrunken dialog can never
-    // index outside the buffer.
     let last_text_row = bottom.saturating_sub(1);
     let put = |row: u16, text: String, style: Style, buf: &mut Buffer| {
         if row >= dialog.y && row < last_text_row {
@@ -614,26 +597,26 @@ pub(crate) fn render_dialog(
     };
     put(
         dialog.y + 1,
-        dialog.heading.chars().take(inner_w).collect::<String>(),
+        truncate_display_width(&dialog.heading, inner_w),
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         buf,
     );
     put(
         dialog.y + 3,
-        dialog.line_one.chars().take(inner_w).collect::<String>(),
+        truncate_display_width(&dialog.line_one, inner_w),
         Style::default(),
         buf,
     );
     put(
         dialog.y + 4,
-        dialog.line_two.chars().take(inner_w).collect::<String>(),
+        truncate_display_width(&dialog.line_two, inner_w),
         Style::default().add_modifier(Modifier::DIM),
         buf,
     );
 
     for (index, label) in [
         (ConfirmDialog::CANCEL, "Cancel"),
-        (ConfirmDialog::CLOSE, dialog.confirm_label),
+        (ConfirmDialog::CONFIRM, dialog.confirm_label),
     ] {
         let row = dialog.item_row(index);
         if row >= bottom.saturating_sub(1) {
@@ -641,7 +624,7 @@ pub(crate) fn render_dialog(
         }
         let active = dialog.selected == index
             || hover.is_some_and(|(hx, hy)| hy == row && hx > dialog.x && hx < right - 1);
-        let mut style = if index == ConfirmDialog::CLOSE {
+        let mut style = if index == ConfirmDialog::CONFIRM {
             Style::default().fg(Color::Red)
         } else {
             Style::default()
@@ -651,12 +634,14 @@ pub(crate) fn render_dialog(
                 .add_modifier(Modifier::REVERSED)
                 .add_modifier(Modifier::BOLD);
         }
-        for x in dialog.x.saturating_add(1)..right.saturating_sub(1) {
-            if let Some(c) = buf.cell_mut((x, row)) {
-                c.reset();
-                c.set_symbol(" ").set_style(style);
-            }
-        }
+        fill_row(
+            buf,
+            dialog.x.saturating_add(1),
+            right.saturating_sub(1),
+            row,
+            " ",
+            style,
+        );
         buf.set_string(inner_x, row, label, style);
     }
 }
@@ -673,40 +658,7 @@ pub(crate) fn render_rename_prompt(buf: &mut Buffer, area: Rect, prompt: &Rename
     let right = x + width;
     let bottom = y + height;
     let border_style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
-
-    for cy in y..bottom {
-        for cx in x..right {
-            if let Some(c) = buf.cell_mut((cx, cy)) {
-                c.reset();
-            }
-        }
-    }
-    for cx in x.saturating_add(1)..right.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((cx, y)) {
-            c.set_symbol("─").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((cx, bottom.saturating_sub(1))) {
-            c.set_symbol("─").set_style(border_style);
-        }
-    }
-    for cy in y.saturating_add(1)..bottom.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, cy)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((right.saturating_sub(1), cy)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-    }
-    for (cx, cy, sym) in [
-        (x, y, "╭"),
-        (right.saturating_sub(1), y, "╮"),
-        (x, bottom.saturating_sub(1), "╰"),
-        (right.saturating_sub(1), bottom.saturating_sub(1), "╯"),
-    ] {
-        if let Some(c) = buf.cell_mut((cx, cy)) {
-            c.set_symbol(sym).set_style(border_style);
-        }
-    }
+    draw_rounded_box(buf, x, y, right, bottom, border_style, true);
 
     buf.set_string(
         x + 2,
@@ -718,10 +670,7 @@ pub(crate) fn render_rename_prompt(buf: &mut Buffer, area: Rect, prompt: &Rename
     buf.set_string(
         x + 2,
         y + 2,
-        field
-            .chars()
-            .take(width.saturating_sub(4) as usize)
-            .collect::<String>(),
+        truncate_display_width(&field, width.saturating_sub(4) as usize),
         Style::default().fg(ACCENT),
     );
     buf.set_string(
@@ -749,89 +698,84 @@ pub(crate) fn render_menu(
         return;
     }
 
-    // Menus paint with the terminal's default background, like the window bodies.
     let border_style = Style::default().add_modifier(Modifier::BOLD);
+    draw_rounded_box(buf, menu.x, menu.y, right, bottom, border_style, true);
 
-    for y in menu.y..bottom {
-        for x in menu.x..right {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.reset();
-            }
-        }
+    let indicator_x = right.saturating_sub(3);
+    if menu.can_scroll_up()
+        && indicator_x > menu.x + 1
+        && let Some(c) = buf.cell_mut((indicator_x, menu.y))
+    {
+        c.reset();
+        c.set_symbol("▲")
+            .set_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     }
-
-    for x in menu.x.saturating_add(1)..right.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, menu.y)) {
-            c.set_symbol("─").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((x, bottom.saturating_sub(1))) {
-            c.set_symbol("─").set_style(border_style);
-        }
-    }
-    for y in menu.y.saturating_add(1)..bottom.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((menu.x, y)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-        if let Some(c) = buf.cell_mut((right.saturating_sub(1), y)) {
-            c.set_symbol("│").set_style(border_style);
-        }
-    }
-    if let Some(c) = buf.cell_mut((menu.x, menu.y)) {
-        c.set_symbol("╭").set_style(border_style);
-    }
-    if let Some(c) = buf.cell_mut((right.saturating_sub(1), menu.y)) {
-        c.set_symbol("╮").set_style(border_style);
-    }
-    if let Some(c) = buf.cell_mut((menu.x, bottom.saturating_sub(1))) {
-        c.set_symbol("╰").set_style(border_style);
-    }
-    if let Some(c) = buf.cell_mut((right.saturating_sub(1), bottom.saturating_sub(1))) {
-        c.set_symbol("╯").set_style(border_style);
+    if menu.can_scroll_down()
+        && indicator_x > menu.x + 1
+        && let Some(c) = buf.cell_mut((indicator_x, bottom.saturating_sub(1)))
+    {
+        c.reset();
+        c.set_symbol("▼")
+            .set_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     }
 
     let inner_width = right.saturating_sub(menu.x + 2) as usize;
-    for (idx, item) in menu.items.iter().enumerate() {
-        let row = menu.row_y(idx);
-        if row >= bottom.saturating_sub(1) {
-            break;
-        }
-        let hovered =
-            hover.is_some_and(|(hx, hy)| hy == row && hx > menu.x && hx < right.saturating_sub(1));
-        let selected = menu.selected == Some(idx) && item.action.is_some();
-        let is_header = item.action.is_none();
-
-        let active = (hovered || selected) && !is_header && item.enabled;
-        let mut style = if is_header {
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-        } else if item.danger {
-            Style::default().fg(Color::Red)
-        } else if !item.enabled {
-            Style::default().add_modifier(Modifier::DIM)
-        } else {
-            Style::default()
-        };
-        if active {
-            style = style
-                .add_modifier(Modifier::REVERSED)
-                .add_modifier(Modifier::BOLD);
-        }
-
-        for x in menu.x.saturating_add(1)..right.saturating_sub(1) {
-            if let Some(c) = buf.cell_mut((x, row)) {
-                c.reset();
-                c.set_symbol(" ").set_style(style);
+    let visible_rows = bottom.saturating_sub(menu.y + 2) as usize;
+    let rows = menu.rows();
+    for (rel, entry) in rows
+        .iter()
+        .skip(menu.scroll_offset)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let row = menu.y + 1 + rel as u16;
+        match *entry {
+            MenuRow::Separator => {
+                fill_row(
+                    buf,
+                    menu.x.saturating_add(1),
+                    right.saturating_sub(1),
+                    row,
+                    "─",
+                    Style::default().add_modifier(Modifier::DIM),
+                );
             }
-        }
+            MenuRow::Item(idx) => {
+                let Some(item) = menu.items.get(idx) else {
+                    continue;
+                };
+                let hovered = hover.is_some_and(|(hx, hy)| {
+                    hy == row && hx > menu.x && hx < right.saturating_sub(1)
+                });
+                let selected = menu.selected == Some(idx) && item.action.is_some();
+                let is_header = item.action.is_none();
 
-        let label: String = item.label.chars().take(inner_width).collect();
-        buf.set_string(menu.x + 2, row, label, style);
-
-        if item.separator_after && row + 1 < bottom.saturating_sub(1) {
-            for x in menu.x.saturating_add(1)..right.saturating_sub(1) {
-                if let Some(c) = buf.cell_mut((x, row + 1)) {
-                    c.set_symbol("─")
-                        .set_style(Style::default().add_modifier(Modifier::DIM));
+                let active = (hovered || selected) && !is_header && item.enabled;
+                let mut style = if is_header {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else if item.danger {
+                    Style::default().fg(Color::Red)
+                } else if !item.enabled {
+                    Style::default().add_modifier(Modifier::DIM)
+                } else {
+                    Style::default()
+                };
+                if active {
+                    style = style
+                        .add_modifier(Modifier::REVERSED)
+                        .add_modifier(Modifier::BOLD);
                 }
+
+                fill_row(
+                    buf,
+                    menu.x.saturating_add(1),
+                    right.saturating_sub(1),
+                    row,
+                    " ",
+                    style,
+                );
+                let label = truncate_display_width(&item.label, inner_width);
+                buf.set_string(menu.x + 2, row, label, style);
             }
         }
     }
@@ -845,14 +789,14 @@ pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, area: Rect, app: &Cli
         if height < desktop_h && width >= 12 {
             let x = area.width.saturating_sub(width) / 2;
             let y = desktop_h.saturating_sub(height) / 2;
-            let cx = x + 4 + prompt.buffer.chars().count() as u16;
+            let cx = x + 4 + display_width(&prompt.buffer);
             if cx < x + width - 1 && y + 2 < desktop_h {
                 frame.set_cursor_position((cx, y + 2));
             }
         }
         return;
     }
-    if app.menu.is_some() {
+    if app.dialog.is_some() || app.menu.is_some() {
         return;
     }
     let Some(win) = app.focused_window() else {
@@ -874,41 +818,10 @@ pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, area: Rect, app: &Cli
     }
 }
 
-pub(crate) fn map_cell_color(c: CellColor) -> Color {
+fn map_cell_color(c: CellColor) -> Color {
     match c {
         CellColor::Default => Color::Reset,
         CellColor::Indexed(i) => Color::Indexed(i),
         CellColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
-    }
-}
-
-pub(crate) struct TerminalGuard;
-
-impl TerminalGuard {
-    pub(crate) fn enter() -> Result<Self> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste,
-            cursor::Hide
-        )?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let mut stdout: Stdout = io::stdout();
-        let _ = execute!(
-            stdout,
-            cursor::Show,
-            DisableBracketedPaste,
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        let _ = disable_raw_mode();
     }
 }

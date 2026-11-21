@@ -1,9 +1,9 @@
 mod client;
 mod daemon;
 mod endpoint;
-mod input;
 mod platform;
 mod protocol;
+mod terminal_encoding;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

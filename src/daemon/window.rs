@@ -1,0 +1,490 @@
+//! Managed PTY window: terminal emulation, I/O threads, snapshots, and child process lifecycle.
+
+use crate::daemon::shell::build_shell_command;
+use crate::protocol::{
+    CellColor, CellSnapshot, MouseEncoding, MouseMode, RectDto, ShellInfo, SpaceId, TerminalModes,
+    WindowId, WindowSnapshot,
+};
+use anyhow::Result;
+use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SCROLLBACK_CAPACITY: usize = 2000;
+/// Per-window PTY input writer queue capacity (~4 MiB split into 16 KiB chunks).
+const PTY_INPUT_QUEUE_CAPACITY: usize = 256;
+const PTY_INPUT_CHUNK_SIZE: usize = 16 * 1024;
+
+pub(crate) enum PtyOutputEvent {
+    Output { id: WindowId, bytes: Vec<u8> },
+    Closed { id: WindowId },
+}
+
+pub(crate) struct VtCallbacks {
+    pub(crate) title: Option<String>,
+    pub(crate) pending_responses: Vec<Vec<u8>>,
+}
+
+impl vt100::Callbacks for VtCallbacks {
+    fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(icon_name)
+            && !text.trim().is_empty()
+        {
+            self.title = Some(text.to_string());
+        }
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(title)
+            && !text.trim().is_empty()
+        {
+            self.title = Some(text.to_string());
+        }
+    }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if c == 'n' && i1.is_none() {
+            let code = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+            if code == 5 {
+                self.pending_responses.push(b"\x1b[0n".to_vec());
+            } else if code == 6 {
+                let (row, col) = screen.cursor_position();
+                let resp = format!("\x1b[{};{}R", row + 1, col + 1);
+                self.pending_responses.push(resp.into_bytes());
+            }
+        } else if c == 'c' && i1.is_none() {
+            self.pending_responses.push(b"\x1b[?1;2c".to_vec());
+        }
+    }
+}
+
+pub(crate) struct ManagedWindow {
+    pub(crate) id: WindowId,
+    pub(crate) space: SpaceId,
+    pub(crate) title: String,
+    pub(crate) rect: RectDto,
+    pub(crate) restore_rect: Option<RectDto>,
+    pub(crate) minimized: bool,
+    pub(crate) maximized: bool,
+    pub(crate) z_order: u64,
+    pub(crate) exited: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) exited_at: Option<Instant>,
+    pub(crate) parser: vt100::Parser<VtCallbacks>,
+    master: Box<dyn MasterPty + Send>,
+    input_tx: SyncSender<Vec<u8>>,
+    pub(crate) child: Box<dyn Child + Send + Sync>,
+    last_screen_hash: Option<u64>,
+    #[cfg(windows)]
+    cached_busy: (bool, Instant),
+}
+
+impl ManagedWindow {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn(
+        id: WindowId,
+        space: SpaceId,
+        rect: RectDto,
+        z_order: u64,
+        shell_path: Option<&str>,
+        available_shells: &[ShellInfo],
+        pty_tx: &SyncSender<PtyOutputEvent>,
+        wake_tx: &Sender<()>,
+    ) -> Result<Self> {
+        let (rows, cols) = rect.inner_size();
+        let pty_system = native_pty_system();
+        let pair = pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let (shell_cmd, title) = build_shell_command(shell_path, available_shells);
+        let child = pair.slave.spawn_command(shell_cmd)?;
+        drop(pair.slave);
+
+        let reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        let input_tx = spawn_pty_writer(writer);
+        spawn_pty_reader(id, reader, pty_tx.clone(), wake_tx.clone());
+
+        let callbacks = VtCallbacks {
+            title: None,
+            pending_responses: Vec::new(),
+        };
+        let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
+        let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
+        let parser =
+            vt100::Parser::new_with_callbacks(nz_rows, nz_cols, SCROLLBACK_CAPACITY, callbacks);
+
+        Ok(Self {
+            id,
+            space,
+            title,
+            rect,
+            restore_rect: None,
+            minimized: false,
+            maximized: false,
+            z_order,
+            exited: false,
+            exit_code: None,
+            exited_at: None,
+            parser,
+            master: pair.master,
+            input_tx,
+            child,
+            last_screen_hash: None,
+            #[cfg(windows)]
+            cached_busy: (false, Instant::now() - Duration::from_secs(1)),
+        })
+    }
+
+    /// Processes incoming PTY bytes and sends back any terminal query responses (DSR/DA).
+    pub(crate) fn process_output(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+        let cb = self.parser.callbacks_mut();
+        if let Some(new_title) = cb.title.take() {
+            self.title = new_title;
+        }
+        let responses: Vec<Vec<u8>> = std::mem::take(&mut cb.pending_responses);
+        for resp in responses {
+            let _ = self.enqueue_input(&resp);
+        }
+    }
+
+    /// True while a foreground job (editor, pager, long command) owns the terminal.
+    #[cfg(unix)]
+    pub(crate) fn has_foreground_job(&mut self) -> bool {
+        match (self.master.process_group_leader(), self.child.process_id()) {
+            (Some(pgid), Some(shell_pid)) => pgid as u32 != shell_pid,
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn has_foreground_job(&mut self) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.cached_busy.1) < Duration::from_millis(200) {
+            return self.cached_busy.0;
+        }
+        let busy = self
+            .child
+            .process_id()
+            .is_some_and(crate::platform::windows_process_has_children);
+        self.cached_busy = (busy, now);
+        busy
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn has_foreground_job(&mut self) -> bool {
+        false
+    }
+
+    /// Enqueues bytes for the dedicated PTY writer thread without blocking the daemon loop.
+    /// Returns `false` if the input queue is saturated or the writer thread has closed.
+    pub(crate) fn enqueue_input(&self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        for chunk in data.chunks(PTY_INPUT_CHUNK_SIZE) {
+            match self.input_tx.try_send(chunk.to_vec()) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+
+    /// Builds a snapshot. `force_cells` includes the terminal grid even when the
+    /// screen is unchanged since the previous broadcast, which new clients need.
+    pub(crate) fn snapshot(&mut self, force_cells: bool, include_cells: bool) -> WindowSnapshot {
+        let screen = self.parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let mut cells = Vec::with_capacity(rows as usize * cols as usize);
+
+        for r in 0..rows {
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    cells.push(CellSnapshot {
+                        text: cell.contents().to_string(),
+                        fg: map_vt_color(cell.fgcolor()),
+                        bg: map_vt_color(cell.bgcolor()),
+                        bold: cell.bold(),
+                        dim: cell.dim(),
+                        italic: cell.italic(),
+                        underline: cell.underline(),
+                        inverse: cell.inverse(),
+                        wide_continuation: cell.is_wide_continuation(),
+                    });
+                } else {
+                    cells.push(CellSnapshot {
+                        text: String::new(),
+                        fg: CellColor::Default,
+                        bg: CellColor::Default,
+                        bold: false,
+                        dim: false,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                        wide_continuation: false,
+                    });
+                }
+            }
+        }
+
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let modes = TerminalModes {
+            cursor_row,
+            cursor_col,
+            hide_cursor: screen.hide_cursor(),
+            application_cursor: screen.application_cursor(),
+            application_keypad: screen.application_keypad(),
+            bracketed_paste: screen.bracketed_paste(),
+            mouse_mode: match screen.mouse_protocol_mode() {
+                vt100::MouseProtocolMode::None => MouseMode::None,
+                vt100::MouseProtocolMode::Press => MouseMode::Press,
+                vt100::MouseProtocolMode::PressRelease => MouseMode::PressRelease,
+                vt100::MouseProtocolMode::ButtonMotion => MouseMode::ButtonMotion,
+                vt100::MouseProtocolMode::AnyMotion => MouseMode::AnyMotion,
+            },
+            mouse_encoding: match screen.mouse_protocol_encoding() {
+                vt100::MouseProtocolEncoding::Default => MouseEncoding::Default,
+                vt100::MouseProtocolEncoding::Utf8 => MouseEncoding::Utf8,
+                vt100::MouseProtocolEncoding::Sgr => MouseEncoding::Sgr,
+            },
+            scrollback: screen.scrollback(),
+            scrollback_len: screen.scrollback_len(),
+        };
+
+        let cells = if include_cells {
+            let hash = hash_cells(rows, cols, &cells);
+            let changed = self.last_screen_hash != Some(hash);
+            self.last_screen_hash = Some(hash);
+            if force_cells || changed {
+                cells
+            } else {
+                Vec::new()
+            }
+        } else {
+            // Reset so the next activation always produces a complete grid.
+            self.last_screen_hash = None;
+            Vec::new()
+        };
+
+        let busy = !self.exited && self.has_foreground_job();
+
+        WindowSnapshot {
+            id: self.id,
+            space: self.space,
+            title: self.title.clone(),
+            rect: self.rect,
+            restore_rect: self.restore_rect,
+            minimized: self.minimized,
+            maximized: self.maximized,
+            z_order: self.z_order,
+            exited: self.exited,
+            exit_code: self.exit_code,
+            busy,
+            rows,
+            cols,
+            cells,
+            modes,
+        }
+    }
+
+    pub(crate) fn resize_pty(&mut self, rect: RectDto, desktop_cols: u16, desktop_rows: u16) {
+        let clamped = rect.clamp_to_desktop(desktop_cols, desktop_rows);
+        self.rect = clamped;
+        let (rows, cols) = clamped.inner_size();
+        let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
+        let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
+        self.parser.screen_mut().set_size(nz_rows, nz_cols);
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
+    /// Forcefully terminates the child process group and shuts down the PTY writer thread.
+    pub(crate) fn terminate(mut self) {
+        drop(self.input_tx);
+        drop(self.master);
+        terminate_child(&mut self.child);
+    }
+
+    /// Closes PTY handles and reaps a child that already exited cleanly.
+    pub(crate) fn reap_exited(self) {
+        drop(self.input_tx);
+        drop(self.master);
+        reap_exited_child(self.child);
+    }
+}
+
+fn spawn_pty_writer(mut writer: Box<dyn Write + Send>) -> SyncSender<Vec<u8>> {
+    let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAPACITY);
+    thread::spawn(move || {
+        while let Ok(chunk) = input_rx.recv() {
+            if writer.write_all(&chunk).is_err() {
+                break;
+            }
+            // Drain any immediately queued chunks before flushing once.
+            for more in input_rx.try_iter() {
+                if writer.write_all(&more).is_err() {
+                    return;
+                }
+            }
+            let _ = writer.flush();
+        }
+    });
+    input_tx
+}
+
+fn spawn_pty_reader(
+    id: WindowId,
+    mut reader: Box<dyn Read + Send>,
+    out_tx: SyncSender<PtyOutputEvent>,
+    wake_tx: Sender<()>,
+) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = out_tx.send(PtyOutputEvent::Closed { id });
+                    let _ = wake_tx.send(());
+                    break;
+                }
+                Ok(n) => {
+                    // Bounded `sync_channel` applies natural backpressure to the PTY slave when
+                    // a child floods stdout (`yes`), preventing unbounded daemon memory growth.
+                    if out_tx
+                        .send(PtyOutputEvent::Output {
+                            id,
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let _ = wake_tx.send(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = out_tx.send(PtyOutputEvent::Closed { id });
+                    let _ = wake_tx.send(());
+                    break;
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn hash_cells(rows: u16, cols: u16, cells: &[CellSnapshot]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |value: u64, hash: &mut u64| {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(u64::from(rows), &mut hash);
+    mix(u64::from(cols), &mut hash);
+    for cell in cells {
+        mix(cell.text.len() as u64, &mut hash);
+        for byte in cell.text.as_bytes() {
+            mix(u64::from(*byte), &mut hash);
+        }
+        let color_key = |color: CellColor| match color {
+            CellColor::Default => 0u64,
+            CellColor::Indexed(i) => 1 << 40 | u64::from(i),
+            CellColor::Rgb(r, g, b) => {
+                2 << 40 | u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b)
+            }
+        };
+        mix(color_key(cell.fg), &mut hash);
+        mix(color_key(cell.bg), &mut hash);
+        let attrs = u64::from(cell.bold)
+            | u64::from(cell.dim) << 1
+            | u64::from(cell.italic) << 2
+            | u64::from(cell.underline) << 3
+            | u64::from(cell.inverse) << 4
+            | u64::from(cell.wide_continuation) << 5;
+        mix(attrs, &mut hash);
+    }
+    hash
+}
+
+fn terminate_child(child: &mut Box<dyn Child + Send + Sync>) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = child.process_id() {
+        let pgid = -(pid as libc::pid_t);
+        // portable-pty makes the child a session/process-group leader. Sending SIGHUP to `-pid`
+        // reaches the whole process group; if anything traps HUP, follow up with SIGTERM/SIGKILL.
+        unsafe {
+            libc::kill(pgid, libc::SIGHUP);
+        }
+        for _ in 0..8 {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        unsafe {
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        for _ in 0..6 {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        unsafe {
+            libc::kill(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Reaps a child whose PTY closed cleanly, avoiding zombie accumulation without blocking forever
+/// if a background job still lingers briefly.
+fn reap_exited_child(mut child: Box<dyn Child + Send + Sync>) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    thread::spawn(move || {
+        for _ in 0..25 {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = child.wait();
+    });
+}
+
+fn map_vt_color(color: vt100::Color) -> CellColor {
+    match color {
+        vt100::Color::Default => CellColor::Default,
+        vt100::Color::Idx(i) => CellColor::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => CellColor::Rgb(r, g, b),
+    }
+}

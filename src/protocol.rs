@@ -6,6 +6,8 @@ pub type SpaceId = u64;
 
 pub const MIN_DESKTOP_COLS: u16 = 40;
 pub const MIN_DESKTOP_ROWS: u16 = 12;
+pub const MIN_WINDOW_WIDTH: u16 = 20;
+pub const MIN_WINDOW_HEIGHT: u16 = 5;
 pub const DOCK_HEIGHT: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,19 +27,15 @@ impl RectDto {
     }
 
     /// Clamps a window rectangle to fit inside the desktop area above the dock.
-    pub fn clamp_to_desktop(
-        self,
-        desktop_cols: u16,
-        desktop_rows: u16,
-        min_width: u16,
-        min_height: u16,
-    ) -> Self {
-        let usable_rows = desktop_rows.saturating_sub(DOCK_HEIGHT).max(min_height);
-        let max_w = desktop_cols.max(min_width);
-        let max_h = usable_rows.max(min_height);
+    pub fn clamp_to_desktop(self, desktop_cols: u16, desktop_rows: u16) -> Self {
+        let usable_rows = desktop_rows
+            .saturating_sub(DOCK_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let max_w = desktop_cols.max(MIN_WINDOW_WIDTH);
+        let max_h = usable_rows.max(MIN_WINDOW_HEIGHT);
 
-        let width = self.width.clamp(min_width, max_w);
-        let height = self.height.clamp(min_height, max_h);
+        let width = self.width.clamp(MIN_WINDOW_WIDTH, max_w);
+        let height = self.height.clamp(MIN_WINDOW_HEIGHT, max_h);
         let x = self.x.min(desktop_cols.saturating_sub(width));
         let y = self.y.min(usable_rows.saturating_sub(height));
 

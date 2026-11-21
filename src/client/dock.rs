@@ -1,10 +1,14 @@
 //! Bottom-dock layout: menu, space chips, and window pills.
 
-use super::*;
+use crate::client::DOCK_MENU_LABEL;
+use crate::client::model::{DockItemAction, DockItemBounds};
+use crate::client::text::{display_width, truncate_display_width};
+use crate::protocol::{SessionSnapshot, SpaceSnapshot, WindowSnapshot};
+use ratatui::layout::Rect;
 
 pub(crate) fn dock_label(win: &WindowSnapshot, duplicate_titles: bool) -> String {
     let marker = if win.busy { "◆ " } else { "" };
-    let title = truncate_chars(&win.title, 16);
+    let title = truncate_display_width(&win.title, 16);
     if duplicate_titles {
         format!(" {marker}#{} {title} ", win.id)
     } else {
@@ -24,7 +28,7 @@ pub(crate) fn has_duplicate_titles(snapshot: &SessionSnapshot) -> bool {
 }
 
 pub(crate) fn space_chip_label(space: &SpaceSnapshot) -> String {
-    let name = truncate_chars(&space.name, 8);
+    let name = truncate_display_width(&space.name, 8);
     let busy = if space.busy_count > 0 { "◆" } else { "" };
     format!(" {busy}{name} ")
 }
@@ -33,7 +37,7 @@ pub(crate) fn layout_dock_items(snapshot: &SessionSnapshot, area: Rect) -> Vec<D
     let mut items = Vec::new();
     let mut cursor_x = 1u16;
 
-    let menu_width = DOCK_MENU_LABEL.chars().count() as u16;
+    let menu_width = display_width(DOCK_MENU_LABEL);
     if cursor_x + menu_width < area.width {
         items.push(DockItemBounds {
             x: cursor_x,
@@ -44,7 +48,7 @@ pub(crate) fn layout_dock_items(snapshot: &SessionSnapshot, area: Rect) -> Vec<D
     }
 
     for space in &snapshot.spaces {
-        let w = space_chip_label(space).chars().count() as u16;
+        let w = display_width(&space_chip_label(space));
         if cursor_x + w + 1 >= area.width {
             break;
         }
@@ -76,7 +80,7 @@ pub(crate) fn layout_dock_items(snapshot: &SessionSnapshot, area: Rect) -> Vec<D
 
     for win in windows {
         let label = dock_label(win, duplicates);
-        let w = label.chars().count() as u16;
+        let w = display_width(&label);
         if cursor_x + w + 1 >= area.width {
             break;
         }
