@@ -4,21 +4,32 @@ A persistent terminal desktop in the spirit of [tuios](https://github.com/Gaurav
 
 ## Installation
 
-Install from GitHub:
+Install the latest prebuilt binary into `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YieldRay/tuidesk/main/install.sh | sh
+```
+
+Install the latest rolling snapshot from `main` (or a specific release tag):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/YieldRay/tuidesk/main/install.sh | sh -s -- --snapshot
+curl -fsSL https://raw.githubusercontent.com/YieldRay/tuidesk/main/install.sh | sh -s -- v0.1.0
+```
+
+Or install from source with Cargo:
 
 ```bash
 cargo install --git https://github.com/YieldRay/tuidesk
 ```
 
-Or install / run from a local checkout:
+Or from a local checkout:
 
 ```bash
 cargo install --path .
 # or run directly:
 cargo run --release
 ```
-
-Prebuilt binaries for Linux, macOS, and Windows are published to the rolling `v0.0.0` snapshot release by CI.
 
 ## Quick Start
 
@@ -183,3 +194,17 @@ Options:
 ```
 
 Session sockets and locks live in a private per-user directory (`$XDG_RUNTIME_DIR/tuidesk` when available, otherwise `/tmp/tuidesk-<uid>` on Unix, or the local application data directory on Windows). Set `TUIDESK_STATE_DIR` to override this path.
+
+## Releasing
+
+Releases are managed with [`cargo-release`](https://github.com/crate-ci/cargo-release) so `Cargo.toml`, `Cargo.lock`, and the `vX.Y.Z` git tag stay in sync (crates.io publishing is disabled; pushing the tag triggers `.github/workflows/release.yml` to build and publish GitHub Release artifacts):
+
+```bash
+cargo install cargo-release
+
+# Preview the release (dry-run by default)
+cargo release patch
+
+# Bump version, commit, tag vX.Y.Z, and push to trigger GitHub Releases
+cargo release patch --execute   # or minor / major / 0.2.0
+```

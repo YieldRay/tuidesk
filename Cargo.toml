@@ -3,6 +3,15 @@ name = "tuidesk"
 version = "0.1.0"
 edition = "2024"
 description = "A persistent terminal desktop: floating PTY windows with a dock, mouse-first controls, and sessions that survive detaching"
+publish = false
+
+[package.metadata.release]
+publish = false
+tag-name = "v{{version}}"
+tag-prefix = "v"
+pre-release-commit-message = "chore: release v{{version}}"
+tag-message = "Release v{{version}}"
+push = true
 
 [[bin]]
 name = "tuidesk"
