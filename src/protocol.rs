@@ -124,10 +124,23 @@ pub enum MouseEncoding {
     Sgr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CursorStyle {
+    #[default]
+    Default,
+    BlinkBlock,
+    SteadyBlock,
+    BlinkUnderline,
+    SteadyUnderline,
+    BlinkBar,
+    SteadyBar,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalModes {
     pub cursor_row: u16,
     pub cursor_col: u16,
+    pub cursor_style: CursorStyle,
     pub hide_cursor: bool,
     pub application_cursor: bool,
     pub application_keypad: bool,
@@ -199,6 +212,7 @@ pub enum ClientMessage {
     Attach {
         desktop_cols: u16,
         desktop_rows: u16,
+        cwd: Option<String>,
     },
     DesktopResize {
         desktop_cols: u16,
@@ -209,6 +223,7 @@ pub enum ClientMessage {
         shell_path: Option<String>,
         /// Defaults to the active space.
         space: Option<SpaceId>,
+        cwd: Option<String>,
     },
     CloseWindow {
         id: WindowId,
@@ -268,6 +283,11 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
     Snapshot(SessionSnapshot),
+    /// OSC 52 clipboard payload emitted by an application inside a PTY window.
+    CopyToClipboard {
+        target: String,
+        data: String,
+    },
     Error(String),
     ShuttingDown,
 }

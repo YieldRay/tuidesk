@@ -102,6 +102,7 @@ pub(crate) fn discover_system_shells() -> Vec<ShellInfo> {
 pub(crate) fn build_shell_command(
     requested_shell: Option<&str>,
     available: &[ShellInfo],
+    requested_cwd: Option<&str>,
 ) -> (CommandBuilder, String) {
     let chosen = requested_shell
         .map(str::trim)
@@ -126,8 +127,15 @@ pub(crate) fn build_shell_command(
         .to_string();
 
     let mut cmd = CommandBuilder::new(&chosen);
-    if let Ok(cwd) = std::env::current_dir() {
-        cmd.cwd(cwd);
+    let cwd = requested_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(dir) = cwd {
+        cmd.cwd(dir);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");

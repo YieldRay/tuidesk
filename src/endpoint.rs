@@ -384,10 +384,9 @@ pub fn connect_or_spawn_daemon(endpoint: &SessionEndpoint) -> Result<LocalSocket
 fn spawn_detached_daemon(session_name: &str) -> Result<()> {
     let exe = std::env::current_exe().context("locate current executable")?;
     let mut cmd = Command::new(exe);
-    // Pass `--session=<name>` as a single argument so names starting with `-` (e.g. `-work`)
-    // are not misinterpreted by clap as CLI flags.
-    cmd.arg("--daemon")
-        .arg(format!("--session={session_name}"))
+    // Pass `--daemon=<name>` as a single argument so names starting with `-` (e.g. `-work`)
+    // are not misinterpreted by clap as separate CLI flags.
+    cmd.arg(format!("--daemon={session_name}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

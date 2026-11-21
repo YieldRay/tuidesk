@@ -27,16 +27,18 @@ Prebuilt binaries for Linux, macOS, and Windows are published to the rolling `v0
 tuidesk
 
 # Start or reattach to a named session
-tuidesk --session work
+tuidesk attach work
 
 # List all running sessions
 tuidesk sessions
 
 # Inspect spaces and windows in a session (does not start a daemon)
 tuidesk list
+tuidesk list work
 
 # Stop a session daemon and terminate its windows (-y / --yes skips confirmation)
 tuidesk kill
+tuidesk kill work -y
 ```
 
 The first launch opens a desktop with a single terminal window and a dock along the bottom. A background daemon owns every PTY, space, and layout, so detaching leaves your shells and running jobs alive.
@@ -56,6 +58,7 @@ The first launch opens a desktop with a single terminal window and a dock along 
 
 Every window hosts a real PTY inside a single-row rounded frame using standard Unicode glyphs (`┤ title ├`), requiring no Nerd Font.
 
+- **Native terminal feel:** new windows inherit your current working directory, focused windows mirror application cursor shapes (`DECSCUSR` block / underline / bar), apps using `OSC 52` copy directly to your host clipboard, and dragging or double-clicking text inside a window selects and copies pane text without capturing window borders.
 - **Platform-native window controls:**
   - **macOS / Linux:** red/yellow/green circles on the left (close, minimize, maximize) that swap to `⊗`, `⊖`, `⊕` on hover; title sits on the right.
   - **Windows:** minimize `-`, maximize `□` (`❐` when maximized), and close `✕` on the right, inverting on hover; title sits on the left.
@@ -65,9 +68,10 @@ Every window hosts a real PTY inside a single-row rounded frame using standard U
 ### Mouse-First Desktop
 
 - Left-click to focus and raise; drag title bars to move; drag edges/corners to resize.
+- Drag or double-click text inside a shell window to select and copy it to the host clipboard via OSC 52.
 - Scroll inside a window to browse up to 2,000 lines of scrollback, with a clickable `↑ N/M` badge on the bottom-right border to return to live output.
 - Mouse-aware apps (`vim`, `htop`, `tmux`) receive translated SGR, UTF-8, or X10 mouse events; hover motion is forwarded only when the app requests any-event tracking (`DECSET 1003`).
-- Right-click empty desktop space, a window title bar, a dock window pill, or a space chip for context menus.
+- Right-click empty desktop space, a window title bar, a dock window pill, or a space chip for context menus (right-clicking a new target switches menus in one click).
 - Middle-click a dock window pill or space chip to close it (with the same safety confirmations as clicking close).
 
 ### Virtual Spaces & Notifications
@@ -81,7 +85,7 @@ A session holds any number of virtual desktops, each with its own windows, stack
 ### Bottom Dock & Scrollable Menus
 
 - Dock groups (`≡ Menu`, space chips, and active-space window pills) are separated by subtle `│` dividers, with a right-aligned `[session]` badge for named sessions when space permits.
-- On narrow screens, overflowing windows collapse into a `+N` pill that opens a scrollable window picker showing focused (`●`), hidden (`○`), busy (`◆`), and alert (`•`) states.
+- On narrow screens or with many spaces/windows, overflowing spaces and windows each collapse into a `+N` pill that opens a scrollable picker showing active/focused (`●`), hidden (`○`), busy (`◆`), and alert (`•`) states (while keeping the active space visible on the dock).
 - All menus scroll vertically on compact terminals (`▲`/`▼` indicators on the border) via mouse wheel or keyboard navigation.
 - `≡ Menu` discovers available shells automatically (`$SHELL`, `/etc/shells`, PowerShell, `cmd.exe`, WSL).
 
@@ -131,7 +135,7 @@ Active when no window is focused (click empty desktop space, pick `Focus desktop
 `tuidesk` can run inside one of its own windows. Give the inner instance a separate session name so it runs its own daemon instead of attaching to the outer session:
 
 ```bash
-tuidesk --session inner
+tuidesk attach inner
 ```
 
 Because focused windows forward all keys directly, `Ctrl+B` reaches the inner instance normally. If the outer menu is open, `Ctrl+B` dismisses it and forwards `Ctrl+B` to the focused pane.
@@ -139,18 +143,18 @@ Because focused windows forward all keys directly, `Ctrl+B` reaches the inner in
 ## CLI Reference
 
 ```
-tuidesk [OPTIONS] [COMMAND]
-
-Options:
-  -s, --session <SESSION>  Session name to attach to or create [default: default]
-  -h, --help               Print help
-  -V, --version            Print version
+tuidesk [COMMAND]
 
 Commands:
-  list                     List active windows in the session
+  attach [SESSION]         Attach to or create a session [default: default]
+  list [SESSION]           List active windows in a session [default: default]
   sessions                 List all active sessions
-  kill                     Stop the background daemon and terminate all windows
+  kill [SESSION]           Stop a session daemon and terminate all its windows [default: default]
       -y, --yes            Skip the confirmation prompt
+
+Options:
+  -h, --help               Print help
+  -V, --version            Print version
 ```
 
 Session sockets and locks live in a private per-user directory (`$XDG_RUNTIME_DIR/tuidesk` when available, otherwise `/tmp/tuidesk-<uid>` on Unix, or the local application data directory on Windows). Set `TUIDESK_STATE_DIR` to override this path.

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct ClientConnection {
     pub(crate) tx: Sender<ServerMessage>,
     pub(crate) attached: bool,
+    pub(crate) cwd: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,11 +198,35 @@ impl SessionState {
         }
     }
 
+    pub(crate) fn broadcast_clipboard(&mut self, target: String, data: String) {
+        let mut dead = Vec::new();
+        for (&client_id, conn) in &self.clients {
+            if !conn.attached {
+                continue;
+            }
+            if conn
+                .tx
+                .send(ServerMessage::CopyToClipboard {
+                    target: target.clone(),
+                    data: data.clone(),
+                })
+                .is_err()
+            {
+                dead.push(client_id);
+            }
+        }
+        for id in dead {
+            self.clients.remove(&id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_window(
         &mut self,
         requested_rect: Option<RectDto>,
         shell_path: Option<String>,
         space: Option<SpaceId>,
+        cwd: Option<String>,
         pty_tx: &SyncSender<PtyOutputEvent>,
         wake_tx: &Sender<()>,
     ) -> Result<()> {
@@ -223,6 +248,7 @@ impl SessionState {
             z_order,
             shell_path.as_deref(),
             &self.available_shells,
+            cwd.as_deref(),
             pty_tx,
             wake_tx,
         )?;

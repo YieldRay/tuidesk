@@ -21,13 +21,9 @@ use std::time::Duration;
     about = "A persistent terminal desktop: floating PTY windows, a dock, and sessions that survive detaching"
 )]
 struct Cli {
-    /// Session name to attach to or create (processes persist per session when TUI exits)
-    #[arg(short, long, default_value = "default")]
-    session: String,
-
     /// Internal flag used to start the background session daemon
-    #[arg(long, hide = true)]
-    daemon: bool,
+    #[arg(long, hide = true, value_name = "SESSION")]
+    daemon: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -35,12 +31,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// List active windows in the session
-    List,
+    /// Attach to or create a session (default when no subcommand is given)
+    Attach {
+        /// Session name
+        #[arg(default_value = "default")]
+        session: String,
+    },
+    /// List active windows in a session
+    List {
+        /// Session name
+        #[arg(default_value = "default")]
+        session: String,
+    },
     /// List all active sessions
     Sessions,
-    /// Stop the background daemon and terminate all terminal processes in the session
+    /// Stop a session daemon and terminate all its terminal processes
     Kill {
+        /// Session name
+        #[arg(default_value = "default")]
+        session: String,
         /// Skip the confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -65,8 +74,8 @@ fn session_window_count(stream: &mut LocalSocketStream) -> Option<usize> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if cli.daemon {
-        let endpoint = SessionEndpoint::resolve(&cli.session)?;
+    if let Some(session) = cli.daemon {
+        let endpoint = SessionEndpoint::resolve(&session)?;
         return daemon::run_daemon(&endpoint);
     }
 
@@ -90,8 +99,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::List) => {
-            let endpoint = SessionEndpoint::resolve(&cli.session)?;
+        Some(Commands::List { session }) => {
+            let endpoint = SessionEndpoint::resolve(&session)?;
             let Some(snap) = query_running_session(&endpoint)? else {
                 println!("Session '{}' is not running.", endpoint.session_name);
                 return Ok(());
@@ -127,8 +136,8 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::Kill { yes }) => {
-            let endpoint = SessionEndpoint::resolve(&cli.session)?;
+        Some(Commands::Kill { session, yes }) => {
+            let endpoint = SessionEndpoint::resolve(&session)?;
             let Ok(mut stream) = endpoint.try_connect() else {
                 println!("Session '{}' is not running.", endpoint.session_name);
                 return Ok(());
@@ -160,9 +169,54 @@ fn main() -> Result<()> {
             println!("Shut down session '{}'.", endpoint.session_name);
             Ok(())
         }
-        None => {
-            let endpoint = SessionEndpoint::resolve(&cli.session)?;
+        Some(Commands::Attach { session }) => {
+            let endpoint = SessionEndpoint::resolve(&session)?;
             client::run_client(&endpoint)
         }
+        None => {
+            let endpoint = SessionEndpoint::resolve("default")?;
+            client::run_client(&endpoint)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_subcommands_take_positional_session_and_reject_session_flag() {
+        let bare = Cli::try_parse_from(["tuidesk"]).unwrap();
+        assert!(bare.daemon.is_none());
+        assert!(bare.command.is_none());
+
+        let attach_default = Cli::try_parse_from(["tuidesk", "attach"]).unwrap();
+        assert!(matches!(
+            attach_default.command,
+            Some(Commands::Attach { ref session }) if session == "default"
+        ));
+
+        let attach_named = Cli::try_parse_from(["tuidesk", "attach", "work"]).unwrap();
+        assert!(matches!(
+            attach_named.command,
+            Some(Commands::Attach { ref session }) if session == "work"
+        ));
+
+        let list_named = Cli::try_parse_from(["tuidesk", "list", "work"]).unwrap();
+        assert!(matches!(
+            list_named.command,
+            Some(Commands::List { ref session }) if session == "work"
+        ));
+
+        let kill_named = Cli::try_parse_from(["tuidesk", "kill", "work", "-y"]).unwrap();
+        assert!(matches!(
+            kill_named.command,
+            Some(Commands::Kill { ref session, yes: true }) if session == "work"
+        ));
+
+        let daemon_hyphen = Cli::try_parse_from(["tuidesk", "--daemon=-work"]).unwrap();
+        assert_eq!(daemon_hyphen.daemon.as_deref(), Some("-work"));
+
+        assert!(Cli::try_parse_from(["tuidesk", "--session", "work"]).is_err());
     }
 }

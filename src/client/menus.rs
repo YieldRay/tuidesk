@@ -10,7 +10,7 @@ use crate::protocol::{DOCK_HEIGHT, SpaceId, SpaceSnapshot, WindowId};
 use ratatui::layout::Rect;
 
 impl ClientApp {
-    pub(crate) fn session_menu_items(&self, include_move_focused: bool) -> Vec<MenuItem> {
+    pub(crate) fn session_menu_items(&self) -> Vec<MenuItem> {
         let shells = &self.snapshot.available_shells;
         let mut items = vec![MenuItem::header("New Window")];
         for (idx, shell) in shells.iter().enumerate() {
@@ -42,20 +42,6 @@ impl ClientApp {
                 "  Previous space",
                 MenuAction::PreviousSpace,
             ));
-        }
-        if include_move_focused
-            && let Some(focused) = self.snapshot.focused_window()
-            && let Some(win) = self.window(focused)
-        {
-            for space in self.snapshot.spaces.iter().filter(|s| s.id != win.space) {
-                items.push(MenuItem::action(
-                    format!(
-                        "  Move window to {}",
-                        truncate_display_width(&space.name, 10)
-                    ),
-                    MenuAction::MoveWindowToSpace(focused, space.id),
-                ));
-            }
         }
 
         let space_windows = self.space_windows();
@@ -136,14 +122,14 @@ impl ClientApp {
     }
 
     pub(crate) fn open_main_menu(&mut self, area: Rect) {
-        let items = self.session_menu_items(true);
+        let items = self.session_menu_items();
         let height = MenuState::content_height(&items);
         let anchor = (1, area.height.saturating_sub(DOCK_HEIGHT + height));
         self.open_menu(MenuKind::Main, items, anchor, 26, area);
     }
 
     pub(crate) fn open_desktop_menu(&mut self, area: Rect, at: (u16, u16)) {
-        let items = self.session_menu_items(false);
+        let items = self.session_menu_items();
         self.open_menu(MenuKind::Desktop, items, at, 26, area);
     }
 
@@ -194,6 +180,39 @@ impl ClientApp {
             pristine: true,
         });
         self.menu = None;
+    }
+
+    pub(crate) fn open_space_overflow_menu(&mut self, area: Rect, anchor_x: u16) {
+        if self.snapshot.spaces.is_empty() {
+            return;
+        }
+        let active_space = self.snapshot.active_space;
+        let mut items = vec![MenuItem::header(format!(
+            "Spaces ({})",
+            self.snapshot.spaces.len()
+        ))];
+        for space in &self.snapshot.spaces {
+            let marker = if space.id == active_space {
+                "● "
+            } else if space.busy_count > 0 {
+                "◆ "
+            } else if space.alert_count > 0 {
+                "• "
+            } else {
+                "  "
+            };
+            let name = truncate_display_width(&space.name, 16);
+            let label = if space.window_count > 0 {
+                format!("  {marker}{name} ({})", space.window_count)
+            } else {
+                format!("  {marker}{name}")
+            };
+            items.push(MenuItem::action(label, MenuAction::SwitchSpace(space.id)));
+        }
+
+        let height = MenuState::content_height(&items);
+        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
+        self.open_menu(MenuKind::SpaceOverflow, items, anchor, 22, area);
     }
 
     pub(crate) fn open_window_overflow_menu(&mut self, area: Rect, anchor_x: u16) {

@@ -1,6 +1,7 @@
 //! TUI client: state, layout, input dispatch, rendering, and daemon IPC event loop.
 
 mod app;
+mod clipboard;
 mod dock;
 mod geometry;
 mod keyboard;

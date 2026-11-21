@@ -2,8 +2,8 @@
 
 use crate::daemon::shell::build_shell_command;
 use crate::protocol::{
-    CellColor, CellSnapshot, MouseEncoding, MouseMode, RectDto, ShellInfo, SpaceId, TerminalModes,
-    WindowId, WindowSnapshot,
+    CellColor, CellSnapshot, CursorStyle, MouseEncoding, MouseMode, RectDto, ShellInfo, SpaceId,
+    TerminalModes, WindowId, WindowSnapshot,
 };
 use anyhow::Result;
 use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
@@ -26,12 +26,21 @@ pub(crate) enum PtyOutputEvent {
 pub(crate) struct VtCallbacks {
     pub(crate) title: Option<String>,
     pub(crate) pending_responses: Vec<Vec<u8>>,
+    pub(crate) pending_clipboard: Vec<(String, String)>,
     pub(crate) bell_rung: bool,
 }
 
 impl vt100::Callbacks for VtCallbacks {
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
         self.bell_rung = true;
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if let (Ok(target), Ok(payload)) = (std::str::from_utf8(ty), std::str::from_utf8(data)) {
+            let target = if target.is_empty() { "c" } else { target };
+            self.pending_clipboard
+                .push((target.to_string(), payload.to_string()));
+        }
     }
 
     fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
@@ -104,6 +113,7 @@ impl ManagedWindow {
         z_order: u64,
         shell_path: Option<&str>,
         available_shells: &[ShellInfo],
+        cwd: Option<&str>,
         pty_tx: &SyncSender<PtyOutputEvent>,
         wake_tx: &Sender<()>,
     ) -> Result<Self> {
@@ -116,7 +126,7 @@ impl ManagedWindow {
             pixel_height: 0,
         })?;
 
-        let (shell_cmd, title) = build_shell_command(shell_path, available_shells);
+        let (shell_cmd, title) = build_shell_command(shell_path, available_shells, cwd);
         let child = pair.slave.spawn_command(shell_cmd)?;
         drop(pair.slave);
 
@@ -128,6 +138,7 @@ impl ManagedWindow {
         let callbacks = VtCallbacks {
             title: None,
             pending_responses: Vec::new(),
+            pending_clipboard: Vec::new(),
             bell_rung: false,
         };
         let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
@@ -159,19 +170,20 @@ impl ManagedWindow {
     }
 
     /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), and
-    /// returns `true` if an audible bell fired during this chunk.
-    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> bool {
+    /// returns `(bell_rung, osc52_clipboard_payloads)` emitted during this chunk.
+    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> (bool, Vec<(String, String)>) {
         self.parser.process(bytes);
         let cb = self.parser.callbacks_mut();
         if let Some(new_title) = cb.title.take() {
             self.title = new_title;
         }
         let bell_rung = std::mem::take(&mut cb.bell_rung);
+        let clipboard = std::mem::take(&mut cb.pending_clipboard);
         let responses: Vec<Vec<u8>> = std::mem::take(&mut cb.pending_responses);
         for resp in responses {
             let _ = self.enqueue_input(&resp);
         }
-        bell_rung
+        (bell_rung, clipboard)
     }
 
     /// Applies the newly probed foreground-job state, raising an alert when an unfocused window
@@ -285,6 +297,15 @@ impl ManagedWindow {
         let modes = TerminalModes {
             cursor_row,
             cursor_col,
+            cursor_style: match screen.cursor_style() {
+                vt100::CursorStyle::Default => CursorStyle::Default,
+                vt100::CursorStyle::BlinkBlock => CursorStyle::BlinkBlock,
+                vt100::CursorStyle::SteadyBlock => CursorStyle::SteadyBlock,
+                vt100::CursorStyle::BlinkUnderline => CursorStyle::BlinkUnderline,
+                vt100::CursorStyle::SteadyUnderline => CursorStyle::SteadyUnderline,
+                vt100::CursorStyle::BlinkVerticalBar => CursorStyle::BlinkBar,
+                vt100::CursorStyle::SteadyVerticalBar => CursorStyle::SteadyBar,
+            },
             hide_cursor: screen.hide_cursor(),
             application_cursor: screen.application_cursor(),
             application_keypad: screen.application_keypad(),

@@ -52,6 +52,7 @@ fn modes() -> TerminalModes {
     TerminalModes {
         cursor_row: 0,
         cursor_col: 0,
+        cursor_style: crate::protocol::CursorStyle::Default,
         hide_cursor: false,
         application_cursor: false,
         application_keypad: false,
@@ -631,6 +632,7 @@ fn render_title_row(style: ButtonStyle) -> String {
         false,
         None,
         None,
+        None,
         style,
     );
     (0..50)
@@ -712,6 +714,7 @@ fn a_higher_window_erases_the_lower_windows_title_pill() {
         false,
         None,
         None,
+        None,
         NATIVE_BUTTON_STYLE,
     );
     render_window(
@@ -722,6 +725,7 @@ fn a_higher_window_erases_the_lower_windows_title_pill() {
         true,
         false,
         false,
+        None,
         None,
         None,
         NATIVE_BUTTON_STYLE,
@@ -782,6 +786,7 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         false,
         None,
         None,
+        None,
         NATIVE_BUTTON_STYLE,
     );
     render_window(
@@ -792,6 +797,7 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         true,
         false,
         false,
+        None,
         None,
         None,
         NATIVE_BUTTON_STYLE,
@@ -1287,6 +1293,7 @@ fn default_color_reverse_video_is_preserved() {
         false,
         None,
         None,
+        None,
         NATIVE_BUTTON_STYLE,
     );
     let cell = &buffer[(1, 1)];
@@ -1345,6 +1352,7 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
         false,
         None,
         None,
+        None,
         NATIVE_BUTTON_STYLE,
     );
     render_window(
@@ -1355,6 +1363,7 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
         true,
         false,
         false,
+        None,
         None,
         None,
         NATIVE_BUTTON_STYLE,
@@ -1645,6 +1654,7 @@ fn wide_unicode_titles_align_title_caps_and_dock_bounds() {
         true,
         false,
         false,
+        None,
         None,
         None,
         ButtonStyle::Mac,
@@ -2260,7 +2270,8 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
         );
     }
 
-    // Main/session menu lists ALL 7 other spaces (no .take(5) cap) plus grid & cascade actions.
+    // Main/session menu keeps grid & cascade actions and omits per-window Move to space entries
+    // (window-specific moves live on the window title-bar and dock-pill context menus).
     app.open_main_menu(area);
     let main_menu = app.menu.as_ref().unwrap();
     assert!(!main_menu.rows().contains(&MenuRow::Separator));
@@ -2276,15 +2287,123 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
             .iter()
             .any(|i| i.action == Some(MenuAction::CascadeWindows))
     );
-    for space_id in 2..=8u64 {
-        assert!(
-            main_menu
-                .items
-                .iter()
-                .any(|i| i.action == Some(MenuAction::MoveWindowToSpace(1, space_id))),
-            "session menu must not cap spaces at 5; missing space {space_id}"
-        );
-    }
+    assert!(
+        !main_menu
+            .items
+            .iter()
+            .any(|i| matches!(i.action, Some(MenuAction::MoveWindowToSpace(_, _)))),
+        "bottom-left menu must not duplicate Move window to <space> entries"
+    );
+}
+
+#[test]
+fn many_spaces_overflow_into_space_picker_without_crowding_windows() {
+    let mut snap = sample_snapshot(vec![sample_window(
+        1,
+        RectDto {
+            x: 2,
+            y: 1,
+            width: 30,
+            height: 10,
+        },
+        1,
+        false,
+    )]);
+    snap.spaces = (1..=12u64)
+        .map(|id| SpaceSnapshot {
+            id,
+            name: format!("sp{id}"),
+            focused_window: (id == 10).then_some(1),
+            window_count: u16::from(id == 10),
+            busy_count: u16::from(id == 3),
+            alert_count: u16::from(id == 5),
+        })
+        .collect();
+    snap.active_space = 10;
+    snap.windows[0].space = 10;
+    snap.windows[0].title = "editor".to_string();
+
+    let area = Rect::new(0, 0, 80, 24);
+    let mut app = ClientApp::new(snap);
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+
+    let shown_spaces: Vec<u64> = app
+        .dock_items
+        .iter()
+        .filter_map(|i| match i.action {
+            DockItemAction::Space(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let space_overflow = app
+        .dock_items
+        .iter()
+        .find_map(|i| match i.action {
+            DockItemAction::SpaceOverflow(n) => Some((i.x, i.width, n)),
+            _ => None,
+        })
+        .expect("many spaces must collapse into a space overflow pill");
+
+    // Active space stays visible even when it sits near the end of the space list.
+    assert!(
+        shown_spaces.contains(&10),
+        "active space 10 must remain visible in {shown_spaces:?}"
+    );
+    assert_eq!(shown_spaces.len() + space_overflow.2, 12);
+
+    // The active window pill still fits because the space section width is capped.
+    assert!(
+        app.dock_items
+            .iter()
+            .any(|i| i.action == DockItemAction::Window(1)),
+        "window pill must not be crowded off the dock by spaces"
+    );
+
+    // Hit-test, hover, and clicking the space overflow pill open the scrollable space picker.
+    let bar_y = area.height - 1;
+    assert_eq!(
+        app.hit_test(space_overflow.0 + 1, bar_y, area),
+        HitRegion::DockSpaceOverflow
+    );
+    assert_eq!(
+        chrome_hover_target(&app, area, Some((space_overflow.0 + 1, bar_y))),
+        Some(ChromeHoverTarget::DockSpaceOverflow)
+    );
+
+    let sink = MockSink::default();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: space_overflow.0 + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+
+    let menu = app.menu.as_ref().expect("space overflow picker opened");
+    assert_eq!(menu.kind, MenuKind::SpaceOverflow);
+    let actions: Vec<MenuAction> = menu.items.iter().filter_map(|i| i.action.clone()).collect();
+    assert_eq!(actions.len(), 12);
+    assert_eq!(actions[9], MenuAction::SwitchSpace(10));
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("● ") && i.label.contains("sp10"))
+    );
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("◆ ") && i.label.contains("sp3"))
+    );
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("• ") && i.label.contains("sp5"))
+    );
 }
 
 #[test]
@@ -2471,7 +2590,9 @@ fn dock_dividers_align_between_sections_without_overlapping_hit_boxes() {
             DockItemAction::Space(id) => space_chip_label(app.space_by_id(id).unwrap()),
             DockItemAction::NewSpace => " + ".to_string(),
             DockItemAction::Window(id) => dock_label(app.window(id).unwrap(), false),
-            DockItemAction::WindowOverflow(n) => overflow_pill_label(n),
+            DockItemAction::SpaceOverflow(n) | DockItemAction::WindowOverflow(n) => {
+                overflow_pill_label(n)
+            }
         };
         assert_eq!(rendered, expected, "mismatch for {:?}", item.action);
     }
@@ -2960,5 +3081,203 @@ fn desktop_shortcuts_work_with_shift_and_distant_clicks_do_not_double_click() {
         sink.take()
             .iter()
             .any(|m| matches!(m, ClientMessage::CreateWindow { .. }))
+    );
+}
+
+#[test]
+fn pane_selection_drag_and_double_click_copy_to_clipboard_and_highlight() {
+    let area = Rect::new(0, 0, 120, 36);
+    let size = Size::new(area.width, area.height);
+    let sink = MockSink::default();
+
+    let rect = RectDto {
+        x: 4,
+        y: 2,
+        width: 30,
+        height: 10,
+    };
+    let mut win = sample_window(1, rect, 1, false);
+    win.cells = blank_cells(win.rows, win.cols);
+    let line0 = "hello world  ";
+    for (i, ch) in line0.chars().enumerate() {
+        win.cells[i].text = ch.to_string();
+    }
+    let cols = win.cols as usize;
+    let line1 = "second line";
+    for (i, ch) in line1.chars().enumerate() {
+        win.cells[cols + i].text = ch.to_string();
+    }
+
+    let mut snap = sample_snapshot(vec![win]);
+    snap.available_shells = vec![ShellInfo {
+        name: "zsh".to_string(),
+        path: "/bin/zsh".to_string(),
+    }];
+    let mut app = ClientApp::with_cwd(snap, Some("/tmp/project".to_string()));
+
+    // Drag across "world" on row 0 (inner cols 6..=10 -> screen cols 11..=15, screen row 3).
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 11,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 15,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 15,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+
+    assert_eq!(
+        app.pending_clipboard,
+        vec![("c".to_string(), "d29ybGQ=".to_string())] // base64("world")
+    );
+    app.pending_clipboard.clear();
+
+    // Highlighted selection renders reversed on the selected cells.
+    let mut buf = Buffer::empty(area);
+    render_desktop(&mut buf, area, &app);
+    assert!(buf[(11, 3)].modifier.contains(Modifier::REVERSED));
+    assert!(buf[(15, 3)].modifier.contains(Modifier::REVERSED));
+    assert!(!buf[(10, 3)].modifier.contains(Modifier::REVERSED));
+
+    // Typing into the focused window clears the selection.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert!(app.selection.is_none());
+
+    // Double-clicking "second" on row 1 (screen col 7, row 4) selects the whole word and copies it.
+    for _ in 0..2 {
+        handle_mouse_event(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 7,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+            &sink,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        app.pending_clipboard,
+        vec![("c".to_string(), "c2Vjb25k".to_string())] // base64("second")
+    );
+}
+
+#[test]
+fn open_menu_switches_immediately_on_right_click_and_propagates_client_cwd() {
+    let area = Rect::new(0, 0, 120, 36);
+    let sink = MockSink::default();
+    let rect = RectDto {
+        x: 10,
+        y: 2,
+        width: 40,
+        height: 12,
+    };
+    let mut app = ClientApp::with_cwd(
+        sample_snapshot(vec![sample_window(1, rect, 1, false)]),
+        Some("/tmp/demo-cwd".to_string()),
+    );
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+
+    // Open main menu, then right-click window 1's title bar directly -> switches in one click.
+    app.open_main_menu(area);
+    assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::Main));
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 25,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(
+        app.menu.as_ref().map(|m| m.kind),
+        Some(MenuKind::WindowTitle(1))
+    );
+
+    // Left-clicking the ≡ Menu dock button while a different menu is open switches directly.
+    let menu_btn_x = app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Menu)
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: menu_btn_x + 1,
+            row: area.height - 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(app.menu.as_ref().map(|m| m.kind), Some(MenuKind::Main));
+
+    // Clicking ≡ Menu again toggles it closed.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: menu_btn_x + 1,
+            row: area.height - 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.menu.is_none());
+
+    // Creating a new window carries the client's working directory.
+    dispatch_menu_action(&mut app, MenuAction::NewWindowDefault, area, &sink).unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::CreateWindow {
+            rect: None,
+            shell_path: None,
+            space: None,
+            cwd: Some("/tmp/demo-cwd".to_string()),
+        }]
     );
 }

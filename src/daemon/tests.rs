@@ -97,7 +97,8 @@ fn read_snapshot_until(
         assert!(Instant::now() < deadline, "timed out waiting for snapshot");
         match read_frame::<_, ServerMessage>(client) {
             Ok(Some(ServerMessage::Snapshot(snapshot))) if predicate(&snapshot) => return snapshot,
-            Ok(Some(ServerMessage::Snapshot(_))) => continue,
+            Ok(Some(ServerMessage::Snapshot(_)))
+            | Ok(Some(ServerMessage::CopyToClipboard { .. })) => continue,
             Ok(Some(ServerMessage::Error(err))) => panic!("daemon error: {err}"),
             Ok(Some(ServerMessage::ShuttingDown)) => panic!("daemon shut down unexpectedly"),
             Ok(None) => panic!("daemon closed the connection"),
@@ -186,6 +187,7 @@ fn spaces_isolate_windows_and_remember_focus() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -216,6 +218,7 @@ fn spaces_isolate_windows_and_remember_focus() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -291,6 +294,7 @@ fn spaces_isolate_windows_and_remember_focus() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -328,6 +332,7 @@ fn pty_process_persists_across_client_disconnect_and_reconnect() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -358,6 +363,7 @@ fn pty_process_persists_across_client_disconnect_and_reconnect() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -382,6 +388,7 @@ fn pty_process_persists_across_client_disconnect_and_reconnect() {
         &ClientMessage::Attach {
             desktop_cols: 110,
             desktop_rows: 34,
+            cwd: None,
         },
     )
     .unwrap();
@@ -434,6 +441,7 @@ fn query_and_discovery_report_live_sessions_without_spawning() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -445,6 +453,7 @@ fn query_and_discovery_report_live_sessions_without_spawning() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -484,6 +493,7 @@ fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -496,6 +506,7 @@ fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -568,6 +579,7 @@ fn background_bell_sets_alert_and_focus_clears_it() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -605,6 +617,7 @@ fn background_bell_sets_alert_and_focus_clears_it() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -713,6 +726,7 @@ fn background_busy_to_idle_transition_raises_alert() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -726,6 +740,7 @@ fn background_busy_to_idle_transition_raises_alert() {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: None,
         },
     )
     .unwrap();
@@ -806,6 +821,7 @@ fn reattaching_on_empty_active_space_does_not_spawn_extra_window() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -836,6 +852,7 @@ fn reattaching_on_empty_active_space_does_not_spawn_extra_window() {
         &ClientMessage::Attach {
             desktop_cols: 100,
             desktop_rows: 30,
+            cwd: None,
         },
     )
     .unwrap();
@@ -848,4 +865,88 @@ fn reattaching_on_empty_active_space_does_not_spawn_extra_window() {
     );
 
     harness.shutdown();
+}
+
+#[test]
+fn windows_inherit_client_cwd_and_forward_cursor_style_and_osc52() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuidesk_cwd_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let cwd_str = canonical.to_string_lossy().into_owned();
+
+    let mut harness = TestDaemon::start("cwd_native");
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::Attach {
+            desktop_cols: 100,
+            desktop_rows: 30,
+            cwd: Some(cwd_str.clone()),
+        },
+    )
+    .unwrap();
+    let snap = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
+    let win_id = snap.windows[0].id;
+
+    // Confirm shell started in the client's working directory and emits DECSCUSR + OSC 52.
+    let cmd = "pwd; printf '\\033[6 q\\033]52;c;aGVsbG8=\\007'\r".as_bytes();
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::PtyInput {
+            id: win_id,
+            data: cmd.to_vec(),
+        },
+    )
+    .unwrap();
+
+    let mut saw_clipboard = false;
+    let mut saw_cursor_and_cwd = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let expected_leaf = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&cwd_str);
+    while Instant::now() < deadline && !(saw_clipboard && saw_cursor_and_cwd) {
+        match read_frame::<_, ServerMessage>(&mut harness.client) {
+            Ok(Some(ServerMessage::CopyToClipboard { target, data })) => {
+                if target == "c" && data == "aGVsbG8=" {
+                    saw_clipboard = true;
+                }
+            }
+            Ok(Some(ServerMessage::Snapshot(s))) => {
+                if let Some(w) = s.windows.iter().find(|w| w.id == win_id)
+                    && w.modes.cursor_style == crate::protocol::CursorStyle::SteadyBar
+                    && window_text(&w.cells).contains(expected_leaf)
+                {
+                    saw_cursor_and_cwd = true;
+                }
+            }
+            Ok(Some(ServerMessage::Error(e))) => panic!("daemon error: {e}"),
+            Ok(Some(ServerMessage::ShuttingDown)) => panic!("unexpected shutdown"),
+            Ok(None) => panic!("daemon closed"),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                write_frame(&mut harness.client, &ClientMessage::RequestSnapshot).unwrap();
+            }
+            Err(err) => panic!("read_frame failed: {err}"),
+        }
+    }
+    assert!(saw_clipboard, "expected OSC 52 clipboard event from PTY");
+    assert!(
+        saw_cursor_and_cwd,
+        "expected window to inherit client cwd and report SteadyBar cursor style"
+    );
+
+    harness.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

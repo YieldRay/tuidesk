@@ -92,6 +92,7 @@ pub(crate) struct ResizeEdges {
 pub(crate) enum HitRegion {
     DockMenuButton,
     DockSpaceChip(SpaceId),
+    DockSpaceOverflow,
     DockNewSpace,
     DockWindowItem(WindowId),
     DockWindowOverflow,
@@ -123,6 +124,7 @@ pub(crate) enum ChromeHoverTarget {
     WindowResizeEdge(WindowId, ResizeEdges),
     DockMenu,
     DockSpace(SpaceId),
+    DockSpaceOverflow,
     DockNewSpace,
     DockWindow(WindowId),
     DockWindowOverflow,
@@ -185,6 +187,7 @@ pub(crate) struct DockItemBounds {
 pub(crate) enum DockItemAction {
     Menu,
     Space(SpaceId),
+    SpaceOverflow(usize),
     NewSpace,
     Window(WindowId),
     WindowOverflow(usize),
@@ -202,6 +205,8 @@ pub(crate) enum MenuKind {
     WindowTitle(WindowId),
     /// Context menu for a space chip in the dock.
     SpaceChip(SpaceId),
+    /// Space picker opened from the dock space overflow pill.
+    SpaceOverflow,
     /// Window picker opened from the dock overflow pill.
     WindowOverflow,
 }

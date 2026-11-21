@@ -241,6 +241,7 @@ mod tests {
         TerminalModes {
             cursor_row: 0,
             cursor_col: 0,
+            cursor_style: crate::protocol::CursorStyle::Default,
             hide_cursor: false,
             application_cursor: false,
             application_keypad: false,

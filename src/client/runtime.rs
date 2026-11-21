@@ -1,6 +1,7 @@
 //! The client's main event loop, terminal setup/teardown, and IPC send path.
 
 use crate::client::app::ClientApp;
+use crate::client::clipboard::write_osc52;
 use crate::client::dock::layout_dock_items;
 use crate::client::keyboard::{handle_key_event, handle_paste};
 use crate::client::model::ConfirmTarget;
@@ -8,10 +9,11 @@ use crate::client::mouse::handle_mouse_event;
 use crate::client::render::{place_cursor, render_desktop};
 use crate::endpoint::{SessionEndpoint, connect_or_spawn_daemon};
 use crate::protocol::{
-    ClientMessage, ServerMessage, SessionSnapshot, SpaceId, SpaceSnapshot, WindowId,
+    ClientMessage, CursorStyle, ServerMessage, SessionSnapshot, SpaceId, SpaceSnapshot, WindowId,
     WindowSnapshot, read_frame, write_frame,
 };
 use anyhow::{Context, Result};
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyEventKind,
@@ -81,6 +83,7 @@ impl Drop for TerminalGuard {
         let mut stdout: Stdout = io::stdout();
         let _ = execute!(
             stdout,
+            SetCursorStyle::DefaultUserShape,
             cursor::Show,
             DisableBracketedPaste,
             DisableMouseCapture,
@@ -94,10 +97,14 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     let stream = Arc::new(connect_or_spawn_daemon(endpoint)?);
     let sender = DaemonSender::new(Arc::clone(&stream));
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 36));
+    let client_cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
 
     sender.send(&ClientMessage::Attach {
         desktop_cols: cols,
         desktop_rows: rows,
+        cwd: client_cwd.clone(),
     })?;
 
     enum DaemonFrame {
@@ -128,10 +135,26 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
 
     let initial_snapshot = match msg_rx.recv_timeout(Duration::from_secs(3)) {
         Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => snap,
+        Ok(DaemonFrame::Message(ServerMessage::CopyToClipboard { .. })) => SessionSnapshot {
+            session_name: endpoint.session_name.clone(),
+            desktop_cols: cols,
+            desktop_rows: rows,
+            active_space: 1,
+            spaces: vec![SpaceSnapshot {
+                id: 1,
+                name: "1".to_string(),
+                focused_window: None,
+                window_count: 0,
+                busy_count: 0,
+                alert_count: 0,
+            }],
+            available_shells: Vec::new(),
+            windows: Vec::new(),
+        },
         Ok(DaemonFrame::Message(ServerMessage::Error(e))) => anyhow::bail!(e),
         Ok(DaemonFrame::Message(ServerMessage::ShuttingDown)) => return Ok(()),
         Ok(DaemonFrame::Error(e)) => anyhow::bail!(
-            "{e} (restart session '{}' with `tuidesk --session {} kill` if a daemon from an older build is running)",
+            "{e} (restart session '{}' with `tuidesk kill {}` if a daemon from an older build is running)",
             endpoint.session_name,
             endpoint.session_name
         ),
@@ -163,8 +186,9 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
 
-    let mut app = ClientApp::new(initial_snapshot);
+    let mut app = ClientApp::with_cwd(initial_snapshot, client_cwd);
     let mut needs_redraw = true;
+    let mut active_cursor_style = CursorStyle::Default;
 
     loop {
         loop {
@@ -172,6 +196,9 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
                 Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => {
                     app.apply_snapshot(snap);
                     needs_redraw = true;
+                }
+                Ok(DaemonFrame::Message(ServerMessage::CopyToClipboard { target, data })) => {
+                    app.pending_clipboard.push((target, data));
                 }
                 Ok(DaemonFrame::Message(ServerMessage::Error(msg))) => {
                     app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
@@ -194,6 +221,13 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
             }
         }
 
+        if !app.pending_clipboard.is_empty() {
+            let mut stdout = io::stdout();
+            for (target, data) in app.pending_clipboard.drain(..) {
+                let _ = write_osc52(&mut stdout, &target, &data);
+            }
+        }
+
         if app.should_detach {
             break;
         }
@@ -205,13 +239,8 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
             needs_redraw = true;
         }
 
-        // Keep the drag preview fresh even when the daemon is idle.
-        if app.drag.is_some() {
-            needs_redraw = true;
-        }
-
         if needs_redraw {
-            draw_frame(&mut terminal, &mut app)?;
+            draw_frame(&mut terminal, &mut app, &mut active_cursor_style)?;
             needs_redraw = false;
         }
 
@@ -251,9 +280,32 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     Ok(())
 }
 
+fn desired_cursor_style(app: &ClientApp) -> CursorStyle {
+    if app.rename.is_some() || app.dialog.is_some() || app.menu.is_some() {
+        return CursorStyle::Default;
+    }
+    app.focused_window()
+        .filter(|w| !w.minimized && !w.exited && !w.modes.hide_cursor && w.modes.scrollback == 0)
+        .map(|w| w.modes.cursor_style)
+        .unwrap_or(CursorStyle::Default)
+}
+
+fn map_cursor_style(style: CursorStyle) -> SetCursorStyle {
+    match style {
+        CursorStyle::Default => SetCursorStyle::DefaultUserShape,
+        CursorStyle::BlinkBlock => SetCursorStyle::BlinkingBlock,
+        CursorStyle::SteadyBlock => SetCursorStyle::SteadyBlock,
+        CursorStyle::BlinkUnderline => SetCursorStyle::BlinkingUnderScore,
+        CursorStyle::SteadyUnderline => SetCursorStyle::SteadyUnderScore,
+        CursorStyle::BlinkBar => SetCursorStyle::BlinkingBar,
+        CursorStyle::SteadyBar => SetCursorStyle::SteadyBar,
+    }
+}
+
 fn draw_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut ClientApp,
+    active_cursor_style: &mut CursorStyle,
 ) -> Result<()> {
     let mut stdout = io::stdout();
     // Synchronized update keeps terminals from painting a half-composited frame, which prevents
@@ -265,6 +317,11 @@ fn draw_frame(
         render_desktop(frame.buffer_mut(), area, app);
         place_cursor(frame, area, app);
     })?;
+    let next_style = desired_cursor_style(app);
+    if next_style != *active_cursor_style {
+        let _ = execute!(stdout, map_cursor_style(next_style));
+        *active_cursor_style = next_style;
+    }
     let _ = execute!(stdout, EndSynchronizedUpdate);
     Ok(())
 }

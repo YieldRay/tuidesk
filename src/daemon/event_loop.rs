@@ -163,12 +163,17 @@ impl SessionDaemon {
 
     fn handle_pty_output(&mut self, id: WindowId, bytes: &[u8]) {
         let is_active_focused = self.state.active_focused_window_id() == Some(id);
+        let mut clipboard_events = Vec::new();
         if let Some(win) = self.state.window_mut(id) {
-            let bell_rung = win.process_output(bytes);
+            let (bell_rung, clipboard) = win.process_output(bytes);
             if bell_rung && !is_active_focused {
                 win.has_alert = true;
             }
+            clipboard_events = clipboard;
             self.state.dirty = true;
+        }
+        for (target, data) in clipboard_events {
+            self.state.broadcast_clipboard(target, data);
         }
     }
 
@@ -185,6 +190,7 @@ impl SessionDaemon {
                     ClientConnection {
                         tx,
                         attached: false,
+                        cwd: None,
                     },
                 );
             }
@@ -209,15 +215,17 @@ impl SessionDaemon {
             ClientMessage::Attach {
                 desktop_cols,
                 desktop_rows,
+                cwd,
             } => {
                 state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
                 state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
                 state.available_shells = discover_system_shells();
                 if let Some(conn) = state.clients.get_mut(&client_id) {
                     conn.attached = true;
+                    conn.cwd = cwd.clone();
                 }
                 if state.windows.is_empty() {
-                    let _ = state.create_window(None, None, None, pty_tx, wake_tx);
+                    let _ = state.create_window(None, None, None, cwd, pty_tx, wake_tx);
                 } else {
                     let active = state.active_space;
                     state.fit_windows_to_desktop(Some(active));
@@ -239,8 +247,16 @@ impl SessionDaemon {
                 rect,
                 shell_path,
                 space,
+                cwd,
             } => {
-                if let Err(err) = state.create_window(rect, shell_path, space, pty_tx, wake_tx)
+                let effective_cwd = cwd.or_else(|| {
+                    state
+                        .clients
+                        .get(&client_id)
+                        .and_then(|conn| conn.cwd.clone())
+                });
+                if let Err(err) =
+                    state.create_window(rect, shell_path, space, effective_cwd, pty_tx, wake_tx)
                     && let Some(conn) = state.clients.get(&client_id)
                 {
                     let _ = conn.tx.send(ServerMessage::Error(format!(

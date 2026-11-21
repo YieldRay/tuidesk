@@ -1,5 +1,6 @@
 //! `ClientApp`: client-side state, snapshot reconciliation, hit-testing, and optimistic drag geometry.
 
+use crate::client::clipboard::PaneSelection;
 use crate::client::geometry::{compute_resized_rect, compute_unmaximized_drag_rect};
 use crate::client::model::{
     ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds, HintCard, HitRegion,
@@ -121,11 +122,15 @@ pub(crate) struct PendingRect {
 pub(crate) enum ClickTarget {
     TitleBar(WindowId),
     Desktop,
+    Pane(WindowId),
 }
 
 pub struct ClientApp {
     pub snapshot: SessionSnapshot,
+    pub(crate) cwd: Option<String>,
     pub(crate) drag: Option<DragState>,
+    pub(crate) selection: Option<PaneSelection>,
+    pub(crate) pending_clipboard: Vec<(String, String)>,
     pub(crate) pending_rects: HashMap<WindowId, PendingRect>,
     pub(crate) menu: Option<MenuState>,
     pub(crate) dialog: Option<ConfirmDialog>,
@@ -141,10 +146,18 @@ pub struct ClientApp {
 }
 
 impl ClientApp {
+    #[cfg(test)]
     pub(crate) fn new(snapshot: SessionSnapshot) -> Self {
+        Self::with_cwd(snapshot, None)
+    }
+
+    pub(crate) fn with_cwd(snapshot: SessionSnapshot, cwd: Option<String>) -> Self {
         Self {
             snapshot,
+            cwd,
             drag: None,
+            selection: None,
+            pending_clipboard: Vec::new(),
             pending_rects: HashMap::new(),
             menu: None,
             dialog: None,
@@ -258,6 +271,14 @@ impl ClientApp {
             self.dialog = None;
             self.rename = None;
             self.drag = None;
+            self.selection = None;
+        }
+        if let Some(sel) = self.selection
+            && self
+                .window(sel.window_id)
+                .is_none_or(|w| w.minimized || w.space != self.snapshot.active_space)
+        {
+            self.selection = None;
         }
         if self.menu.as_ref().is_some_and(|m| self.menu_target_gone(m)) {
             self.menu = None;
@@ -291,6 +312,7 @@ impl ClientApp {
     fn menu_target_gone(&self, menu: &MenuState) -> bool {
         match menu.kind {
             MenuKind::Main | MenuKind::Desktop => false,
+            MenuKind::SpaceOverflow => self.snapshot.spaces.is_empty(),
             MenuKind::WindowOverflow => self.space_windows().is_empty(),
             MenuKind::SpaceChip(id) => self.space_by_id(id).is_none(),
             MenuKind::WindowPill(id) | MenuKind::WindowTitle(id) => self.window(id).is_none(),
@@ -397,6 +419,7 @@ impl ClientApp {
                     return match item.action {
                         DockItemAction::Menu => HitRegion::DockMenuButton,
                         DockItemAction::Space(id) => HitRegion::DockSpaceChip(id),
+                        DockItemAction::SpaceOverflow(_) => HitRegion::DockSpaceOverflow,
                         DockItemAction::NewSpace => HitRegion::DockNewSpace,
                         DockItemAction::Window(id) => HitRegion::DockWindowItem(id),
                         DockItemAction::WindowOverflow(_) => HitRegion::DockWindowOverflow,

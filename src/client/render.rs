@@ -1,6 +1,7 @@
 //! Drawing of the desktop, windows, dock, and modal overlays onto a `ratatui` buffer.
 
 use crate::client::app::ClientApp;
+use crate::client::clipboard::PaneSelection;
 use crate::client::dock::{
     dock_divider_columns, dock_label, dock_session_badge, has_duplicate_titles,
     overflow_pill_label, space_chip_label,
@@ -108,6 +109,9 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         let hover_edges = hovered_resize
             .filter(|(id, _)| *id == win.id)
             .map(|(_, edges)| edges);
+        let selection = app
+            .selection
+            .filter(|sel| sel.window_id == win.id && (sel.anchor != sel.head || !sel.active));
         render_window(
             buf,
             area,
@@ -118,6 +122,7 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
             is_resizing,
             app.hover_point,
             hover_edges,
+            selection,
             NATIVE_BUTTON_STYLE,
         );
     }
@@ -271,6 +276,7 @@ pub(crate) fn render_window(
     resizing: bool,
     hover: Option<(u16, u16)>,
     hovered_resize: Option<ResizeEdges>,
+    selection: Option<PaneSelection>,
     style: ButtonStyle,
 ) {
     let max_y = desktop.height.saturating_sub(DOCK_HEIGHT);
@@ -303,7 +309,7 @@ pub(crate) fn render_window(
     render_window_controls(buf, win, rect, focused, hover, style);
     render_window_title_pill(buf, win, rect, right, width, focused, dragging, style);
     render_window_scrollback_badge(buf, desktop, win, rect, hover);
-    render_window_cells(buf, win, rect, width, height);
+    render_window_cells(buf, win, rect, width, height, selection);
     if resizing {
         render_resize_dimensions_badge(buf, rect, width, height);
     }
@@ -566,6 +572,7 @@ fn render_window_cells(
     rect: RectDto,
     width: u16,
     height: u16,
+    selection: Option<PaneSelection>,
 ) {
     let inner_w = width.saturating_sub(2);
     let inner_h = height.saturating_sub(CHROME_TOP + 1);
@@ -606,6 +613,9 @@ fn render_window_cells(
             // (swapping two `Color::Reset` values is a no-op).
             if src.inverse {
                 modifier |= Modifier::REVERSED;
+            }
+            if selection.is_some_and(|sel| sel.contains(c, r)) {
+                modifier.toggle(Modifier::REVERSED);
             }
 
             let sym = if src.text.is_empty() {
@@ -697,7 +707,7 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
                 };
                 (dock_label(win, duplicates), style)
             }
-            DockItemAction::WindowOverflow(count) => {
+            DockItemAction::SpaceOverflow(count) | DockItemAction::WindowOverflow(count) => {
                 let style = if hovered {
                     Style::default()
                         .fg(ACCENT)
@@ -729,15 +739,18 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         .unwrap_or(0);
 
     if let Some((notice, _)) = &app.status_notice {
-        let text = truncate_display_width(notice, area.width.saturating_sub(4) as usize);
-        let width = display_width(&text);
-        let x = area.width.saturating_sub(width + 2);
-        buf.set_string(
-            x,
-            bar_y,
-            text,
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        );
+        let available = area.width.saturating_sub(items_end.saturating_add(4));
+        if available >= 6 {
+            let text = truncate_display_width(notice, available as usize);
+            let width = display_width(&text);
+            let x = area.width.saturating_sub(width + 1);
+            buf.set_string(
+                x,
+                bar_y,
+                text,
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            );
+        }
     } else if let Some(badge) = dock_session_badge(&app.snapshot) {
         let badge_w = display_width(&badge);
         if badge_w > 0 && items_end.saturating_add(3).saturating_add(badge_w) < area.width {

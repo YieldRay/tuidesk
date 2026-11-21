@@ -202,6 +202,7 @@ fn handle_desktop_key(
                     rect: None,
                     shell_path: None,
                     space: None,
+                    cwd: app.cwd.clone(),
                 })?,
                 'm' => app.open_main_menu(area),
                 'q' => app.should_detach = true,
@@ -233,6 +234,7 @@ fn handle_desktop_key(
 }
 
 fn handle_window_key(app: &mut ClientApp, key: KeyEvent, sink: &impl MessageSink) -> Result<()> {
+    app.selection = None;
     // A focused window owns the keyboard: every key is encoded for its terminal.
     if let Some(win) = app.focused_window() {
         let bytes = encode_key_event(key, &win.modes);
@@ -286,11 +288,13 @@ pub(crate) fn dispatch_menu_action(
             rect: None,
             shell_path: Some(path),
             space: None,
+            cwd: app.cwd.clone(),
         })?,
         MenuAction::NewWindowDefault => sink.send(&ClientMessage::CreateWindow {
             rect: None,
             shell_path: None,
             space: None,
+            cwd: app.cwd.clone(),
         })?,
         MenuAction::FocusWindow(id) => sink.send(&ClientMessage::FocusWindow { id })?,
         MenuAction::HideWindow(id) => sink.send(&ClientMessage::SetMinimized {
