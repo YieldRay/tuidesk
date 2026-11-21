@@ -26,9 +26,14 @@ pub(crate) enum PtyOutputEvent {
 pub(crate) struct VtCallbacks {
     pub(crate) title: Option<String>,
     pub(crate) pending_responses: Vec<Vec<u8>>,
+    pub(crate) bell_rung: bool,
 }
 
 impl vt100::Callbacks for VtCallbacks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell_rung = true;
+    }
+
     fn set_window_icon_name(&mut self, _: &mut vt100::Screen, icon_name: &[u8]) {
         if let Ok(text) = std::str::from_utf8(icon_name)
             && !text.trim().is_empty()
@@ -80,13 +85,14 @@ pub(crate) struct ManagedWindow {
     pub(crate) exited: bool,
     pub(crate) exit_code: Option<i32>,
     pub(crate) exited_at: Option<Instant>,
+    pub(crate) pty_closed_at: Option<Instant>,
+    pub(crate) has_alert: bool,
+    pub(crate) busy: bool,
     pub(crate) parser: vt100::Parser<VtCallbacks>,
     master: Box<dyn MasterPty + Send>,
     input_tx: SyncSender<Vec<u8>>,
     pub(crate) child: Box<dyn Child + Send + Sync>,
     last_screen_hash: Option<u64>,
-    #[cfg(windows)]
-    cached_busy: (bool, Instant),
 }
 
 impl ManagedWindow {
@@ -122,6 +128,7 @@ impl ManagedWindow {
         let callbacks = VtCallbacks {
             title: None,
             pending_responses: Vec::new(),
+            bell_rung: false,
         };
         let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
         let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
@@ -140,32 +147,65 @@ impl ManagedWindow {
             exited: false,
             exit_code: None,
             exited_at: None,
+            pty_closed_at: None,
+            has_alert: false,
+            busy: false,
             parser,
             master: pair.master,
             input_tx,
             child,
             last_screen_hash: None,
-            #[cfg(windows)]
-            cached_busy: (false, Instant::now() - Duration::from_secs(1)),
         })
     }
 
-    /// Processes incoming PTY bytes and sends back any terminal query responses (DSR/DA).
-    pub(crate) fn process_output(&mut self, bytes: &[u8]) {
+    /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), and
+    /// returns `true` if an audible bell fired during this chunk.
+    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> bool {
         self.parser.process(bytes);
         let cb = self.parser.callbacks_mut();
         if let Some(new_title) = cb.title.take() {
             self.title = new_title;
         }
+        let bell_rung = std::mem::take(&mut cb.bell_rung);
         let responses: Vec<Vec<u8>> = std::mem::take(&mut cb.pending_responses);
         for resp in responses {
             let _ = self.enqueue_input(&resp);
         }
+        bell_rung
+    }
+
+    /// Applies the newly probed foreground-job state, raising an alert when an unfocused window
+    /// transitions from busy to idle. Returns `true` if `busy` or `has_alert` changed.
+    pub(crate) fn apply_busy_state(&mut self, new_busy: bool, is_active_focused: bool) -> bool {
+        let busy = !self.exited && new_busy;
+        let finished_job = self.busy && !busy;
+        let state_changed = self.busy != busy;
+        self.busy = busy;
+        if finished_job && !is_active_focused && !self.has_alert {
+            self.has_alert = true;
+            return true;
+        }
+        state_changed
+    }
+
+    /// Marks the child exited if `try_wait()` reports a status. Returns `true` if newly exited.
+    pub(crate) fn check_child_exit(&mut self) -> bool {
+        if self.exited {
+            return false;
+        }
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.exited = true;
+            self.busy = false;
+            self.exit_code = Some(status.exit_code() as i32);
+            self.exited_at = Some(Instant::now());
+            return true;
+        }
+        false
     }
 
     /// True while a foreground job (editor, pager, long command) owns the terminal.
     #[cfg(unix)]
-    pub(crate) fn has_foreground_job(&mut self) -> bool {
+    pub(crate) fn probe_foreground_job(&mut self) -> bool {
         match (self.master.process_group_leader(), self.child.process_id()) {
             (Some(pgid), Some(shell_pid)) => pgid as u32 != shell_pid,
             _ => false,
@@ -173,21 +213,17 @@ impl ManagedWindow {
     }
 
     #[cfg(windows)]
-    pub(crate) fn has_foreground_job(&mut self) -> bool {
-        let now = Instant::now();
-        if now.duration_since(self.cached_busy.1) < Duration::from_millis(200) {
-            return self.cached_busy.0;
-        }
-        let busy = self
-            .child
+    pub(crate) fn probe_foreground_job_with_parents(
+        &self,
+        parent_pids: &std::collections::HashSet<u32>,
+    ) -> bool {
+        self.child
             .process_id()
-            .is_some_and(crate::platform::windows_process_has_children);
-        self.cached_busy = (busy, now);
-        busy
+            .is_some_and(|pid| parent_pids.contains(&pid))
     }
 
     #[cfg(not(any(unix, windows)))]
-    pub(crate) fn has_foreground_job(&mut self) -> bool {
+    pub(crate) fn probe_foreground_job(&mut self) -> bool {
         false
     }
 
@@ -284,8 +320,6 @@ impl ManagedWindow {
             Vec::new()
         };
 
-        let busy = !self.exited && self.has_foreground_job();
-
         WindowSnapshot {
             id: self.id,
             space: self.space,
@@ -297,7 +331,8 @@ impl ManagedWindow {
             z_order: self.z_order,
             exited: self.exited,
             exit_code: self.exit_code,
-            busy,
+            busy: self.busy,
+            has_alert: self.has_alert,
             rows,
             cols,
             cells,
@@ -320,11 +355,26 @@ impl ManagedWindow {
         });
     }
 
-    /// Forcefully terminates the child process group and shuts down the PTY writer thread.
-    pub(crate) fn terminate(mut self) {
+    /// Terminates the child process group synchronously (used during daemon shutdown so children
+    /// are reaped before the daemon exits).
+    pub(crate) fn terminate_sync(mut self) {
         drop(self.input_tx);
         drop(self.master);
         terminate_child(&mut self.child);
+    }
+
+    /// Closes PTY handles immediately and escalates signals on a background thread so closing
+    /// busy windows or populated spaces never stalls the daemon event loop.
+    pub(crate) fn terminate_async(self) {
+        drop(self.input_tx);
+        drop(self.master);
+        let mut child = self.child;
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::spawn(move || {
+            terminate_child(&mut child);
+        });
     }
 
     /// Closes PTY handles and reaps a child that already exited cleanly.

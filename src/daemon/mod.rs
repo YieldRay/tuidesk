@@ -33,7 +33,7 @@ pub fn run_daemon(endpoint: &SessionEndpoint) -> Result<()> {
         wake_tx,
     };
 
-    let mut daemon = SessionDaemon::new();
+    let mut daemon = SessionDaemon::new(endpoint.session_name.clone());
     daemon.run(listener, channels);
 
     endpoint.remove_own_socket(socket_inode);

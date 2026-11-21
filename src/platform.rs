@@ -224,7 +224,7 @@ pub fn default_state_dir() -> PathBuf {
 
     #[cfg(not(unix))]
     {
-        if let Some(proj) = directories::ProjectDirs::from("io", "tuidesk", "tuidesk") {
+        if let Some(proj) = directories::ProjectDirs::from("fun", "yieldray", "tuidesk") {
             return proj.data_local_dir().to_path_buf();
         }
         std::env::temp_dir().join("tuidesk")
@@ -312,22 +312,21 @@ pub fn owner_only_pipe_security_descriptor()
     SecurityDescriptor::deserialize(&wide)
 }
 
-/// Checks whether a shell process currently has any descendant / child process attached.
+/// Collects all parent process IDs that currently own at least one non-ConPTY child process
+/// using a single process-table snapshot.
 #[cfg(windows)]
-pub fn windows_process_has_children(shell_pid: u32) -> bool {
+pub fn windows_parent_pids_with_children() -> std::collections::HashSet<u32> {
+    use std::collections::HashSet;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
-    if shell_pid == 0 {
-        return false;
-    }
-
+    let mut parents = HashSet::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        return false;
+        return parents;
     }
 
     let mut entry = PROCESSENTRY32W {
@@ -335,10 +334,9 @@ pub fn windows_process_has_children(shell_pid: u32) -> bool {
         ..Default::default()
     };
 
-    let mut found = false;
     let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) != 0 };
     while has_entry {
-        if entry.th32ParentProcessID == shell_pid && entry.th32ProcessID != shell_pid {
+        if entry.th32ParentProcessID != 0 && entry.th32ProcessID != entry.th32ParentProcessID {
             // ConPTY helpers (conhost.exe / OpenConsole.exe) are normally parented to the daemon,
             // not the shell. Filtering them keeps an idle shell idle under unusual console configs.
             let len = entry
@@ -348,8 +346,7 @@ pub fn windows_process_has_children(shell_pid: u32) -> bool {
                 .unwrap_or(entry.szExeFile.len());
             let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
             if exe != "conhost.exe" && exe != "openconsole.exe" {
-                found = true;
-                break;
+                parents.insert(entry.th32ParentProcessID);
             }
         }
         has_entry = unsafe { Process32NextW(snapshot, &mut entry) != 0 };
@@ -358,7 +355,7 @@ pub fn windows_process_has_children(shell_pid: u32) -> bool {
     unsafe {
         let _ = CloseHandle(snapshot);
     }
-    found
+    parents
 }
 
 /// Verifies that a connected Unix domain socket peer has the same effective UID as the daemon.

@@ -32,6 +32,53 @@ pub fn button_columns(rect: RectDto, style: ButtonStyle) -> Option<(u16, u16, u1
     })
 }
 
+/// Label and `(start_col, end_col_exclusive, row)` bounds of the bottom-right scrollback
+/// badge when the window is scrolled into history, or `None` when at live output or too narrow.
+pub(crate) fn scrollback_badge_layout(
+    rect: RectDto,
+    scrollback: usize,
+    scrollback_len: usize,
+    desktop_cols: u16,
+    desktop_rows: u16,
+) -> Option<(String, u16, u16, u16)> {
+    if scrollback == 0 {
+        return None;
+    }
+    let max_y = desktop_rows.saturating_sub(DOCK_HEIGHT);
+    if rect.width < 6 || rect.height < 5 || rect.x >= desktop_cols || rect.y >= max_y {
+        return None;
+    }
+    let right = rect.x.saturating_add(rect.width).min(desktop_cols);
+    let bottom = rect.y.saturating_add(rect.height).min(max_y);
+    let width = right.saturating_sub(rect.x);
+    let height = bottom.saturating_sub(rect.y);
+    if width < 4 || height < 4 {
+        return None;
+    }
+    let label = if scrollback_len > 0 {
+        format!(" ↑ {scrollback}/{scrollback_len} ")
+    } else {
+        format!(" ↑ {scrollback} ")
+    };
+    let label_width = display_width(&label);
+    // Keep at least two border columns on the left and two on the right (corner + 1 cell).
+    let inner_left = rect.x.saturating_add(2);
+    let inner_right = right.saturating_sub(2);
+    if inner_right.saturating_sub(inner_left) < label_width {
+        return None;
+    }
+    let start_x = inner_right.saturating_sub(label_width);
+    let badge_row = bottom.saturating_sub(1);
+    Some((label, start_x, inner_right, badge_row))
+}
+
+/// Which half of the desktop a window is tiled onto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TileSide {
+    Left,
+    Right,
+}
+
 /// Which edges of a window are being dragged during a resize operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResizeEdges {
@@ -47,9 +94,11 @@ pub(crate) enum HitRegion {
     DockSpaceChip(SpaceId),
     DockNewSpace,
     DockWindowItem(WindowId),
+    DockWindowOverflow,
     WindowClose(WindowId),
     WindowMinimize(WindowId),
     WindowMaximize(WindowId),
+    WindowScrollReset(WindowId),
     WindowTitleBar(WindowId),
     WindowResizeEdge {
         id: WindowId,
@@ -70,10 +119,13 @@ pub(crate) enum ChromeHoverTarget {
     WindowClose(WindowId),
     WindowMinimize(WindowId),
     WindowMaximize(WindowId),
+    WindowScrollReset(WindowId),
+    WindowResizeEdge(WindowId, ResizeEdges),
     DockMenu,
     DockSpace(SpaceId),
     DockNewSpace,
     DockWindow(WindowId),
+    DockWindowOverflow,
     DesktopHint(HintAction),
 }
 
@@ -86,7 +138,6 @@ pub(crate) enum HintAction {
     SelectWindow,
     ActivateWindow,
     CloseSelected,
-    NextSpace,
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +154,6 @@ pub(crate) struct HintCard {
     pub(crate) y: u16,
     pub(crate) width: u16,
     pub(crate) height: u16,
-    pub(crate) footer: &'static str,
     pub(crate) key_width: u16,
     pub(crate) rows: Vec<HintRow>,
 }
@@ -137,6 +187,7 @@ pub(crate) enum DockItemAction {
     Space(SpaceId),
     NewSpace,
     Window(WindowId),
+    WindowOverflow(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +202,8 @@ pub(crate) enum MenuKind {
     WindowTitle(WindowId),
     /// Context menu for a space chip in the dock.
     SpaceChip(SpaceId),
+    /// Window picker opened from the dock overflow pill.
+    WindowOverflow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +215,10 @@ pub(crate) enum MenuAction {
     ShowWindow(WindowId),
     MaximizeWindow(WindowId),
     RestoreWindow(WindowId),
+    TileWindow(WindowId, TileSide),
     CloseWindow(WindowId),
+    TileGrid,
+    CascadeWindows,
     HideAllWindows,
     ShowAllWindows,
     FocusDesktop,
@@ -203,11 +259,6 @@ impl MenuItem {
         self
     }
 
-    pub(crate) fn disabled(mut self) -> Self {
-        self.enabled = false;
-        self
-    }
-
     /// Inserts a horizontal divider line directly above this menu item.
     pub(crate) fn separator_before(mut self) -> Self {
         self.separator_before = true;
@@ -245,14 +296,81 @@ pub(crate) enum KeyRoute {
 pub(crate) struct RenamePrompt {
     pub(crate) space: SpaceId,
     pub(crate) buffer: String,
+    /// True until the user edits or moves inside the initial name; the first typed character or
+    /// paste replaces the pre-filled buffer instead of appending to it.
+    pub(crate) pristine: bool,
 }
 
 impl RenamePrompt {
+    /// Bounding box `(x, y, width, height)` of the centered rename prompt, or `None` when the
+    /// terminal is too small to display it cleanly.
+    pub(crate) fn layout(area: Rect) -> Option<(u16, u16, u16, u16)> {
+        let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+        let width = 44.min(area.width.saturating_sub(4)).max(24.min(area.width));
+        let height = 5u16;
+        if height >= desktop_h || width < 12 {
+            return None;
+        }
+        let x = area.width.saturating_sub(width) / 2;
+        let y = desktop_h.saturating_sub(height) / 2;
+        Some((x, y, width, height))
+    }
+
+    pub(crate) fn contains(area: Rect, col: u16, row: u16) -> bool {
+        let Some((x, y, width, height)) = Self::layout(area) else {
+            return false;
+        };
+        col >= x && col < x.saturating_add(width) && row >= y && row < y.saturating_add(height)
+    }
+
     pub(crate) fn insert(&mut self, c: char) {
+        if self.pristine {
+            self.buffer.clear();
+            self.pristine = false;
+        }
         if self.buffer.chars().count() >= 12 {
             return;
         }
         self.buffer.push(c);
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        self.pristine = false;
+        self.buffer.pop();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pristine = false;
+        self.buffer.clear();
+    }
+
+    pub(crate) fn delete_last_word(&mut self) {
+        self.pristine = false;
+        while self.buffer.chars().last().is_some_and(char::is_whitespace) {
+            self.buffer.pop();
+        }
+        while self
+            .buffer
+            .chars()
+            .last()
+            .is_some_and(|ch| !ch.is_whitespace())
+        {
+            self.buffer.pop();
+        }
+    }
+
+    pub(crate) fn paste(&mut self, text: &str) {
+        let mut chars = text.chars().filter(|c| !c.is_control()).peekable();
+        if chars.peek().is_none() {
+            return;
+        }
+        if self.pristine {
+            self.buffer.clear();
+            self.pristine = false;
+        }
+        for c in chars {
+            self.insert(c);
+        }
     }
 }
 
@@ -269,8 +387,7 @@ pub(crate) enum ConfirmTarget {
 pub(crate) struct ConfirmDialog {
     pub(crate) target: ConfirmTarget,
     pub(crate) heading: String,
-    pub(crate) line_one: String,
-    pub(crate) line_two: String,
+    pub(crate) message: String,
     pub(crate) confirm_label: &'static str,
     pub(crate) x: u16,
     pub(crate) y: u16,
@@ -282,26 +399,26 @@ pub(crate) struct ConfirmDialog {
 impl ConfirmDialog {
     pub(crate) const CANCEL: usize = 0;
     pub(crate) const CONFIRM: usize = 1;
-    pub(crate) const HEIGHT: u16 = 9;
+    pub(crate) const HEIGHT: u16 = 8;
 
     pub(crate) fn centered(
         target: ConfirmTarget,
         heading: String,
-        line_one: String,
-        line_two: String,
+        message: String,
         confirm_label: &'static str,
         preferred_width: u16,
         area: Rect,
     ) -> Self {
-        let width = preferred_width.min(area.width.saturating_sub(4)).max(28);
+        let width = preferred_width
+            .min(area.width.saturating_sub(4))
+            .max(28.min(area.width));
         let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
         let x = area.width.saturating_sub(width) / 2;
         let y = desktop_h.saturating_sub(Self::HEIGHT) / 2;
         Self {
             target,
             heading,
-            line_one,
-            line_two,
+            message,
             confirm_label,
             x,
             y,
@@ -312,7 +429,7 @@ impl ConfirmDialog {
     }
 
     pub(crate) fn item_row(&self, index: usize) -> u16 {
-        self.y + if index == Self::CANCEL { 6 } else { 7 }
+        self.y + if index == Self::CANCEL { 5 } else { 6 }
     }
 
     pub(crate) fn contains(&self, x: u16, y: u16) -> bool {

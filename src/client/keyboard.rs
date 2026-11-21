@@ -1,6 +1,7 @@
 //! Keyboard, paste, and menu-action dispatch routed by the active modal state.
 
 use crate::client::app::{ClientApp, neighbouring_space};
+use crate::client::geometry::{cascade_rects, tile_grid_rects, tile_half_rect};
 use crate::client::model::{ConfirmDialog, KeyRoute, MenuAction};
 use crate::client::runtime::{
     MessageSink, apply_confirm_target, request_close_space, request_close_window,
@@ -30,8 +31,8 @@ pub(crate) fn handle_key_event(
 fn handle_dialog_key(app: &mut ClientApp, key: KeyEvent, sink: &impl MessageSink) -> Result<()> {
     let mut decided: Option<bool> = None;
     match key.code {
-        KeyCode::Esc | KeyCode::Char('n') => decided = Some(false),
-        KeyCode::Char('y') => decided = Some(true),
+        KeyCode::Esc | KeyCode::Char('n' | 'N') => decided = Some(false),
+        KeyCode::Char('y' | 'Y') => decided = Some(true),
         KeyCode::Enter => {
             decided = app
                 .dialog
@@ -70,8 +71,15 @@ fn handle_rename_key(app: &mut ClientApp, key: KeyEvent, sink: &impl MessageSink
         match key.code {
             KeyCode::Enter => submit = true,
             KeyCode::Esc => cancel = true,
-            KeyCode::Backspace => {
-                prompt.buffer.pop();
+            KeyCode::Backspace => prompt.backspace(),
+            KeyCode::Left | KeyCode::Right => {
+                prompt.pristine = false;
+            }
+            KeyCode::Char('u' | 'U') if key.modifiers == KeyModifiers::CONTROL => {
+                prompt.clear();
+            }
+            KeyCode::Char('w' | 'W') if key.modifiers == KeyModifiers::CONTROL => {
+                prompt.delete_last_word();
             }
             KeyCode::Char(c)
                 if !key.modifiers.intersects(
@@ -184,35 +192,41 @@ fn handle_desktop_key(
             }
         }
         KeyCode::Esc => app.desktop_selected = None,
-        KeyCode::Char(c) if key.modifiers.is_empty() => match c {
-            'n' => sink.send(&ClientMessage::CreateWindow {
-                rect: None,
-                shell_path: None,
-                space: None,
-            })?,
-            'm' => app.open_main_menu(area),
-            'q' => app.should_detach = true,
-            'h' => app.desktop_cycle_selection(-1),
-            'l' => app.desktop_cycle_selection(1),
-            '[' => {
-                if let Some(id) = neighbouring_space(&app.snapshot, -1) {
-                    sink.send(&ClientMessage::SwitchSpace { id })?;
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            match c {
+                'n' => sink.send(&ClientMessage::CreateWindow {
+                    rect: None,
+                    shell_path: None,
+                    space: None,
+                })?,
+                'm' => app.open_main_menu(area),
+                'q' => app.should_detach = true,
+                'h' => app.desktop_cycle_selection(-1),
+                'l' => app.desktop_cycle_selection(1),
+                '[' => {
+                    if let Some(id) = neighbouring_space(&app.snapshot, -1) {
+                        sink.send(&ClientMessage::SwitchSpace { id })?;
+                    }
                 }
-            }
-            ']' => {
-                if let Some(id) = neighbouring_space(&app.snapshot, 1) {
-                    sink.send(&ClientMessage::SwitchSpace { id })?;
+                ']' => {
+                    if let Some(id) = neighbouring_space(&app.snapshot, 1) {
+                        sink.send(&ClientMessage::SwitchSpace { id })?;
+                    }
                 }
-            }
-            digit @ '1'..='9' => {
-                let index = digit as usize - '1' as usize;
-                if let Some(space) = app.snapshot.spaces.get(index) {
-                    let id = space.id;
-                    sink.send(&ClientMessage::SwitchSpace { id })?;
+                digit @ '1'..='9' => {
+                    let index = digit as usize - '1' as usize;
+                    if let Some(space) = app.snapshot.spaces.get(index) {
+                        let id = space.id;
+                        sink.send(&ClientMessage::SwitchSpace { id })?;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         _ => {}
     }
     Ok(())
@@ -252,9 +266,7 @@ pub(crate) fn handle_paste(app: &mut ClientApp, text: &str, sink: &impl MessageS
         }
         KeyRoute::Rename => {
             if let Some(prompt) = &mut app.rename {
-                for c in text.chars().filter(|c| !c.is_control()) {
-                    prompt.insert(c);
-                }
+                prompt.paste(text);
             }
         }
         KeyRoute::Dialog | KeyRoute::Menu | KeyRoute::Desktop => {}
@@ -296,6 +308,35 @@ pub(crate) fn dispatch_menu_action(
                 desktop_rows: area.height,
             })?
         }
+        MenuAction::TileWindow(id, side) => {
+            let rect = tile_half_rect(side, area.width, area.height);
+            app.set_local_rect(id, rect);
+            if app.window(id).is_some_and(|w| w.minimized) {
+                sink.send(&ClientMessage::SetMinimized {
+                    id,
+                    minimized: false,
+                })?;
+            } else if app.snapshot.focused_window() != Some(id) {
+                sink.send(&ClientMessage::FocusWindow { id })?;
+            }
+            sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
+        }
+        MenuAction::TileGrid => {
+            let ids: Vec<_> = app.visible_space_windows().iter().map(|w| w.id).collect();
+            let rects = tile_grid_rects(ids.len(), area.width, area.height);
+            for (id, rect) in ids.into_iter().zip(rects) {
+                app.set_local_rect(id, rect);
+                sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
+            }
+        }
+        MenuAction::CascadeWindows => {
+            let ids: Vec<_> = app.visible_space_windows().iter().map(|w| w.id).collect();
+            let rects = cascade_rects(ids.len(), area.width, area.height);
+            for (id, rect) in ids.into_iter().zip(rects) {
+                app.set_local_rect(id, rect);
+                sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
+            }
+        }
         MenuAction::CloseWindow(id) => request_close_window(app, id, area, sink)?,
         MenuAction::HideAllWindows => sink.send(&ClientMessage::HideAllWindows)?,
         MenuAction::ShowAllWindows => sink.send(&ClientMessage::ShowAllWindows)?,
@@ -326,7 +367,14 @@ pub(crate) fn dispatch_menu_action(
         MenuAction::RenameSpace(id) => app.open_rename_prompt(id),
         MenuAction::CloseSpace(id) => request_close_space(app, id, area, sink)?,
         MenuAction::Detach => app.should_detach = true,
-        MenuAction::QuitAll => app.open_quit_dialog(area),
+        MenuAction::QuitAll => {
+            if app.snapshot.windows.is_empty() {
+                app.quit_daemon = true;
+                app.should_detach = true;
+            } else {
+                app.open_quit_dialog(area);
+            }
+        }
     }
     Ok(())
 }

@@ -100,22 +100,49 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
         desktop_rows: rows,
     })?;
 
-    let (msg_tx, msg_rx): (mpsc::Sender<ServerMessage>, Receiver<ServerMessage>) = mpsc::channel();
+    enum DaemonFrame {
+        Message(ServerMessage),
+        Error(String),
+    }
+
+    let (msg_tx, msg_rx): (mpsc::Sender<DaemonFrame>, Receiver<DaemonFrame>) = mpsc::channel();
     let read_stream = Arc::clone(&stream);
     thread::spawn(move || {
         let mut r: &Stream = &read_stream;
-        while let Ok(Some(msg)) = read_frame::<_, ServerMessage>(&mut r) {
-            if msg_tx.send(msg).is_err() {
-                break;
+        loop {
+            match read_frame::<_, ServerMessage>(&mut r) {
+                Ok(Some(msg)) => {
+                    if msg_tx.send(DaemonFrame::Message(msg)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let _ =
+                        msg_tx.send(DaemonFrame::Error(format!("IPC error from daemon: {err}")));
+                    break;
+                }
             }
         }
     });
 
     let initial_snapshot = match msg_rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(ServerMessage::Snapshot(snap)) => snap,
-        Ok(ServerMessage::Error(e)) => anyhow::bail!(e),
-        Ok(ServerMessage::ShuttingDown) => return Ok(()),
-        Err(_) => SessionSnapshot {
+        Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => snap,
+        Ok(DaemonFrame::Message(ServerMessage::Error(e))) => anyhow::bail!(e),
+        Ok(DaemonFrame::Message(ServerMessage::ShuttingDown)) => return Ok(()),
+        Ok(DaemonFrame::Error(e)) => anyhow::bail!(
+            "{e} (restart session '{}' with `tuidesk --session {} kill` if a daemon from an older build is running)",
+            endpoint.session_name,
+            endpoint.session_name
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!(
+                "daemon for session '{}' disconnected before sending an initial snapshot",
+                endpoint.session_name
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => SessionSnapshot {
+            session_name: endpoint.session_name.clone(),
             desktop_cols: cols,
             desktop_rows: rows,
             active_space: 1,
@@ -125,6 +152,7 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
                 focused_window: None,
                 window_count: 0,
                 busy_count: 0,
+                alert_count: 0,
             }],
             available_shells: Vec::new(),
             windows: Vec::new(),
@@ -141,17 +169,22 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     loop {
         loop {
             match msg_rx.try_recv() {
-                Ok(ServerMessage::Snapshot(snap)) => {
+                Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => {
                     app.apply_snapshot(snap);
                     needs_redraw = true;
                 }
-                Ok(ServerMessage::Error(msg)) => {
+                Ok(DaemonFrame::Message(ServerMessage::Error(msg))) => {
                     app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
                     needs_redraw = true;
                 }
-                Ok(ServerMessage::ShuttingDown) => {
+                Ok(DaemonFrame::Message(ServerMessage::ShuttingDown)) => {
                     app.should_detach = true;
                     break;
+                }
+                Ok(DaemonFrame::Error(err)) => {
+                    drop(terminal);
+                    drop(_guard);
+                    anyhow::bail!("{err}");
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {

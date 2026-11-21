@@ -25,8 +25,8 @@ pub(crate) const PENDING_GRACE: Duration = Duration::from_millis(1200);
 pub(crate) const DOCK_MENU_LABEL: &str = " ≡ Menu ";
 /// Accent color taken from the terminal palette, so it works on light and dark themes.
 pub(crate) const ACCENT: Color = Color::Cyan;
-/// Powerline rounded caps used around the window title.
-pub(crate) const TITLE_CAP_LEFT: char = '\u{e0b6}';
-pub(crate) const TITLE_CAP_RIGHT: char = '\u{e0b4}';
+/// Standard box-drawing caps connecting smoothly into the `─` window border.
+pub(crate) const TITLE_CAP_LEFT: char = '┤';
+pub(crate) const TITLE_CAP_RIGHT: char = '├';
 
 pub use runtime::run_client;

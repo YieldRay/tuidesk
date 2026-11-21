@@ -1,11 +1,12 @@
 use crate::platform::{FileLock, default_state_dir, ensure_private_dir};
+use crate::protocol::{ClientMessage, ServerMessage, SessionSnapshot, read_frame, write_frame};
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(windows)]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use interprocess::local_socket::{ListenerOptions, Name, prelude::*};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -252,6 +253,97 @@ pub fn session_state_dir() -> Result<PathBuf> {
         return Ok(PathBuf::from(override_dir.trim()));
     }
     Ok(default_state_dir())
+}
+
+/// Summary of an active session discovered in the state directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSession {
+    pub session_name: String,
+    pub space_count: usize,
+    pub window_count: usize,
+    pub busy_count: usize,
+}
+
+/// Probes a live daemon stream for a snapshot and returns its session summary.
+fn probe_stream_snapshot(stream: &mut LocalSocketStream) -> Option<SessionSnapshot> {
+    #[cfg(unix)]
+    {
+        let _ = stream.set_recv_timeout(Some(Duration::from_millis(500)));
+    }
+    write_frame(stream, &ClientMessage::RequestSnapshot).ok()?;
+    match read_frame::<_, ServerMessage>(stream).ok()? {
+        Some(ServerMessage::Snapshot(snap)) => Some(snap),
+        _ => None,
+    }
+}
+
+/// Connects to an endpoint if a daemon is running and fetches a snapshot without spawning one.
+pub fn query_running_session(endpoint: &SessionEndpoint) -> Result<Option<SessionSnapshot>> {
+    let Ok(mut stream) = endpoint.try_connect() else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        let _ = stream.set_recv_timeout(Some(Duration::from_secs(2)));
+    }
+    write_frame(&mut stream, &ClientMessage::RequestSnapshot)?;
+    match read_frame::<_, ServerMessage>(&mut stream)? {
+        Some(ServerMessage::Snapshot(snap)) => Ok(Some(snap)),
+        _ => Ok(None),
+    }
+}
+
+/// Discovers active sessions inside `dir` by probing live sockets (Unix) or named pipes (Windows).
+pub fn discover_active_sessions_in_dir(dir: &Path) -> Result<Vec<DiscoveredSession>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+
+    let mut sessions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(mut stream) = connect_candidate_entry(&path) else {
+            continue;
+        };
+        if let Some(snap) = probe_stream_snapshot(&mut stream) {
+            let busy_count = snap.windows.iter().filter(|w| w.busy).count();
+            sessions.push(DiscoveredSession {
+                session_name: snap.session_name,
+                space_count: snap.spaces.len(),
+                window_count: snap.windows.len(),
+                busy_count,
+            });
+        }
+    }
+    sessions.sort_by(|a, b| a.session_name.cmp(&b.session_name));
+    Ok(sessions)
+}
+
+#[cfg(unix)]
+fn connect_candidate_entry(path: &Path) -> Option<LocalSocketStream> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("sock") {
+        return None;
+    }
+    let rendered = path.to_str()?;
+    let name = rendered.to_fs_name::<GenericFilePath>().ok()?;
+    LocalSocketStream::connect(name).ok()
+}
+
+#[cfg(windows)]
+fn connect_candidate_entry(path: &Path) -> Option<LocalSocketStream> {
+    let file_name = path.file_name()?.to_str()?;
+    let encoded_name = file_name.strip_suffix(".daemon.lock")?;
+    let user_scope = crate::platform::current_user_sid_string()
+        .unwrap_or_else(|_| std::env::var("USERNAME").unwrap_or_else(|_| "user".into()));
+    let pipe_name = format!("tuidesk-{user_scope}-{encoded_name}");
+    let name = pipe_name.as_str().to_ns_name::<GenericNamespaced>().ok()?;
+    LocalSocketStream::connect(name).ok()
+}
+
+/// Discovers active sessions in the default `session_state_dir()`.
+pub fn discover_active_sessions() -> Result<Vec<DiscoveredSession>> {
+    let dir = session_state_dir()?;
+    discover_active_sessions_in_dir(&dir)
 }
 
 pub fn connect_or_spawn_daemon(endpoint: &SessionEndpoint) -> Result<LocalSocketStream> {

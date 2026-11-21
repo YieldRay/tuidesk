@@ -3,8 +3,8 @@
 use crate::daemon::shell::discover_system_shells;
 use crate::daemon::window::{ManagedWindow, PtyOutputEvent};
 use crate::protocol::{
-    DOCK_HEIGHT, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RectDto,
-    ServerMessage, SessionSnapshot, ShellInfo, SpaceId, SpaceSnapshot, WindowId, WindowSnapshot,
+    DOCK_HEIGHT, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, MIN_WINDOW_HEIGHT, RectDto, ServerMessage,
+    SessionSnapshot, ShellInfo, SpaceId, SpaceSnapshot, WindowId, WindowSnapshot,
 };
 use anyhow::Result;
 use std::collections::HashMap;
@@ -24,6 +24,7 @@ pub(crate) struct Space {
 }
 
 pub(crate) struct SessionState {
+    pub(crate) session_name: String,
     pub(crate) desktop_cols: u16,
     pub(crate) desktop_rows: u16,
     next_window_id: WindowId,
@@ -37,11 +38,14 @@ pub(crate) struct SessionState {
     pub(crate) dirty: bool,
     pub(crate) needs_full_broadcast: bool,
     pub(crate) shutdown: bool,
+    #[cfg(windows)]
+    last_busy_poll: Option<Instant>,
 }
 
 impl SessionState {
-    pub(crate) fn new(desktop_cols: u16, desktop_rows: u16) -> Self {
+    pub(crate) fn new(session_name: String, desktop_cols: u16, desktop_rows: u16) -> Self {
         Self {
+            session_name,
             desktop_cols: desktop_cols.max(MIN_DESKTOP_COLS),
             desktop_rows: desktop_rows.max(MIN_DESKTOP_ROWS),
             next_window_id: 1,
@@ -59,6 +63,8 @@ impl SessionState {
             dirty: false,
             needs_full_broadcast: true,
             shutdown: false,
+            #[cfg(windows)]
+            last_busy_poll: None,
         }
     }
 
@@ -115,11 +121,15 @@ impl SessionState {
             .map(|space| {
                 let mut window_count = 0u16;
                 let mut busy_count = 0u16;
+                let mut alert_count = 0u16;
                 for w in &windows {
                     if w.space == space.id {
                         window_count = window_count.saturating_add(1);
                         if w.busy {
                             busy_count = busy_count.saturating_add(1);
+                        }
+                        if w.has_alert {
+                            alert_count = alert_count.saturating_add(1);
                         }
                     }
                 }
@@ -129,11 +139,13 @@ impl SessionState {
                     focused_window: space.focused_window,
                     window_count,
                     busy_count,
+                    alert_count,
                 }
             })
             .collect();
 
         SessionSnapshot {
+            session_name: self.session_name.clone(),
             desktop_cols: self.desktop_cols,
             desktop_rows: self.desktop_rows,
             active_space: active,
@@ -143,8 +155,14 @@ impl SessionState {
         }
     }
 
-    fn has_attached_clients(&self) -> bool {
+    pub(crate) fn has_attached_clients(&self) -> bool {
         self.clients.values().any(|c| c.attached)
+    }
+
+    pub(crate) fn has_pending_auto_close(&self) -> bool {
+        self.windows.iter().any(|w| {
+            (w.exited && w.exit_code == Some(0)) || (!w.exited && w.pty_closed_at.is_some())
+        })
     }
 
     pub(crate) fn broadcast_snapshot(&mut self) {
@@ -215,23 +233,27 @@ impl SessionState {
     }
 
     fn default_cascade_rect(&self, id: WindowId) -> RectDto {
-        let usable_rows = self.desktop_rows.saturating_sub(DOCK_HEIGHT).max(8);
-        let width = ((self.desktop_cols as u32 * 64) / 100).clamp(
-            MIN_WINDOW_WIDTH as u32,
-            self.desktop_cols.max(MIN_WINDOW_WIDTH) as u32,
-        ) as u16;
-        let height = ((usable_rows as u32 * 72) / 100).clamp(
-            MIN_WINDOW_HEIGHT as u32,
-            usable_rows.max(MIN_WINDOW_HEIGHT) as u32,
-        ) as u16;
-        let offset = ((id.saturating_sub(1)) % 6) as u16;
-        let x = (2 + offset * 3).min(self.desktop_cols.saturating_sub(width));
-        let y = (1 + offset * 2).min(usable_rows.saturating_sub(height));
-        RectDto {
-            x,
-            y,
-            width,
-            height,
+        let step = ((id.saturating_sub(1)) % 6) as u16;
+        RectDto::cascade_step(step, self.desktop_cols, self.desktop_rows)
+    }
+
+    /// Returns the window currently receiving keyboard focus on the active space, if visible.
+    pub(crate) fn active_focused_window_id(&self) -> Option<WindowId> {
+        let focused = self.space(self.active_space)?.focused_window?;
+        self.windows
+            .iter()
+            .any(|w| w.id == focused && w.space == self.active_space && !w.minimized)
+            .then_some(focused)
+    }
+
+    /// Clears `has_alert` on whichever window is currently focused on the active space.
+    pub(crate) fn clear_active_focused_alert(&mut self) {
+        if let Some(id) = self.active_focused_window_id()
+            && let Some(win) = self.window_mut(id)
+            && win.has_alert
+        {
+            win.has_alert = false;
+            self.dirty = true;
         }
     }
 
@@ -239,6 +261,7 @@ impl SessionState {
         let next_z = self.next_z_order;
         let Some(space_id) = self.window_mut(id).map(|win| {
             win.minimized = false;
+            win.has_alert = false;
             win.z_order = next_z;
             win.space
         }) else {
@@ -256,6 +279,13 @@ impl SessionState {
     pub(crate) fn focus_in_space(&mut self, space: SpaceId, id: Option<WindowId>) {
         if let Some(target) = self.space_mut(space) {
             target.focused_window = id;
+        }
+        if space == self.active_space
+            && let Some(win_id) = id
+            && let Some(win) = self.window_mut(win_id)
+            && !win.minimized
+        {
+            win.has_alert = false;
         }
     }
 
@@ -285,7 +315,7 @@ impl SessionState {
         if let Some(pos) = self.windows.iter().position(|w| w.id == id) {
             let win = self.windows.remove(pos);
             let space = win.space;
-            win.terminate();
+            win.terminate_async();
             self.after_removal(space);
         }
     }
@@ -303,7 +333,7 @@ impl SessionState {
     /// Terminates and reaps all remaining window processes when the session daemon shuts down.
     pub(crate) fn terminate_all_windows(&mut self) {
         for win in self.windows.drain(..) {
-            win.terminate();
+            win.terminate_sync();
         }
     }
 
@@ -363,7 +393,7 @@ impl SessionState {
         let mut remaining = Vec::with_capacity(self.windows.len());
         for win in self.windows.drain(..) {
             if win.space == id {
-                win.terminate();
+                win.terminate_async();
             } else {
                 remaining.push(win);
             }
@@ -382,17 +412,15 @@ impl SessionState {
         if self.space(space).is_none() {
             return;
         }
-        let Some(source) = self.window_mut(id).map(|win| {
-            let source = win.space;
-            win.space = space;
-            win.minimized = false;
-            source
-        }) else {
+        let Some(win) = self.window_mut(id) else {
             return;
         };
+        let source = win.space;
         if source == space {
             return;
         }
+        win.space = space;
+        win.minimized = false;
         self.repair_focus(source);
         self.repair_focus(space);
         self.dirty = true;
@@ -421,24 +449,81 @@ impl SessionState {
         // The newly visible space may hold windows sized for a different terminal.
         self.fit_windows_to_desktop(Some(id));
         self.repair_focus(id);
+        self.clear_active_focused_alert();
         self.needs_full_broadcast = true;
         self.dirty = true;
     }
 
+    /// Handles PTY reader EOF for a window without blindly dropping non-zero failures.
+    pub(crate) fn handle_pty_closed(&mut self, id: WindowId) {
+        let Some(win) = self.window_mut(id) else {
+            return;
+        };
+        let newly_exited = win.check_child_exit();
+        if win.pty_closed_at.is_none() {
+            win.pty_closed_at = Some(Instant::now());
+        }
+        if newly_exited {
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn poll_children(&mut self) {
+        const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(200);
+        let active_focused = self.active_focused_window_id();
+
+        #[cfg(windows)]
+        let windows_parents = {
+            const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+            let now = Instant::now();
+            let due = self
+                .last_busy_poll
+                .is_none_or(|prev| now.duration_since(prev) >= BUSY_POLL_INTERVAL);
+            if due && self.windows.iter().any(|w| !w.exited) {
+                self.last_busy_poll = Some(now);
+                Some(crate::platform::windows_parent_pids_with_children())
+            } else {
+                None
+            }
+        };
+
         let mut finished = Vec::new();
         for win in &mut self.windows {
-            if !win.exited
-                && let Ok(Some(status)) = win.child.try_wait()
-            {
-                win.exited = true;
-                win.exit_code = Some(status.exit_code() as i32);
-                win.exited_at = Some(Instant::now());
+            if win.check_child_exit() {
                 self.dirty = true;
             }
-            if let Some(at) = win.exited_at
-                && at.elapsed() >= Duration::from_millis(200)
+            let is_active_focused = active_focused == Some(win.id);
+            #[cfg(windows)]
+            let busy_changed = match &windows_parents {
+                Some(parents) => {
+                    let busy = !win.exited && win.probe_foreground_job_with_parents(parents);
+                    win.apply_busy_state(busy, is_active_focused)
+                }
+                None => false,
+            };
+            #[cfg(not(windows))]
+            let busy_changed = {
+                let busy = !win.exited && win.probe_foreground_job();
+                win.apply_busy_state(busy, is_active_focused)
+            };
+            if busy_changed {
+                self.dirty = true;
+            }
+
+            if win.exited {
+                // Clean exits (`0`) auto-close after a brief grace period; non-zero exits stay
+                // open so the user can inspect the error output before closing manually.
+                if win.exit_code == Some(0)
+                    && let Some(at) = win.exited_at
+                    && at.elapsed() >= AUTO_CLOSE_DELAY
+                {
+                    finished.push(win.id);
+                }
+            } else if let Some(closed_at) = win.pty_closed_at
+                && closed_at.elapsed() >= AUTO_CLOSE_DELAY
             {
+                // PTY hit EOF and the child still hasn't reported an exit status after waiting;
+                // close normally rather than stranding a dead PTY window.
                 finished.push(win.id);
             }
         }

@@ -46,6 +46,40 @@ impl RectDto {
             height,
         }
     }
+
+    /// Default floating window `(width, height)` for a desktop (roughly 2/3 of the usable area).
+    pub fn default_restore_size(desktop_cols: u16, desktop_rows: u16) -> (u16, u16) {
+        let usable_rows = desktop_rows
+            .saturating_sub(DOCK_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let width = (desktop_cols * 2 / 3).max(MIN_WINDOW_WIDTH);
+        let height = (usable_rows * 2 / 3).max(MIN_WINDOW_HEIGHT);
+        (width, height)
+    }
+
+    /// Stepped floating window rectangle used for newly spawned and cascaded windows.
+    pub fn cascade_step(step: u16, desktop_cols: u16, desktop_rows: u16) -> Self {
+        let usable_rows = desktop_rows
+            .saturating_sub(DOCK_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let width = ((desktop_cols as u32 * 64) / 100).clamp(
+            MIN_WINDOW_WIDTH as u32,
+            desktop_cols.max(MIN_WINDOW_WIDTH) as u32,
+        ) as u16;
+        let height = ((usable_rows as u32 * 72) / 100).clamp(
+            MIN_WINDOW_HEIGHT as u32,
+            usable_rows.max(MIN_WINDOW_HEIGHT) as u32,
+        ) as u16;
+        let x = (2 + step * 3).min(desktop_cols.saturating_sub(width));
+        let y = (1 + step * 2).min(usable_rows.saturating_sub(height));
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+        .clamp_to_desktop(desktop_cols, desktop_rows)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +146,7 @@ pub struct SpaceSnapshot {
     pub focused_window: Option<WindowId>,
     pub window_count: u16,
     pub busy_count: u16,
+    pub alert_count: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +163,8 @@ pub struct WindowSnapshot {
     pub exit_code: Option<i32>,
     /// A foreground job (editor, pager, long command) is attached to the PTY.
     pub busy: bool,
+    /// Unseen bell or background job completion on an unfocused window.
+    pub has_alert: bool,
     pub rows: u16,
     pub cols: u16,
     pub cells: Vec<CellSnapshot>,
@@ -136,6 +173,7 @@ pub struct WindowSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
+    pub session_name: String,
     pub desktop_cols: u16,
     pub desktop_rows: u16,
     pub active_space: SpaceId,

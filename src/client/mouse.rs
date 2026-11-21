@@ -1,12 +1,14 @@
 //! Mouse hit-testing, drag/resize gestures, context menus, and pane mouse forwarding.
 
 use crate::client::DOUBLE_CLICK_MS;
-use crate::client::app::{ClickTarget, ClientApp, DragState, neighbouring_space};
+use crate::client::app::{ClickTarget, ClientApp, DragState};
 use crate::client::keyboard::dispatch_menu_action;
 use crate::client::model::{
-    ChromeHoverTarget, ConfirmDialog, DockItemAction, HintAction, HitRegion,
+    ChromeHoverTarget, ConfirmDialog, DockItemAction, HintAction, HitRegion, RenamePrompt,
 };
-use crate::client::runtime::{MessageSink, apply_confirm_target, request_close_window};
+use crate::client::runtime::{
+    MessageSink, apply_confirm_target, request_close_space, request_close_window,
+};
 use crate::protocol::{
     ClientMessage, DOCK_HEIGHT, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseMode, RectDto,
 };
@@ -28,10 +30,13 @@ pub(crate) fn handle_mouse_event(
     app.hover_point = Some((mouse.column, mouse.row));
 
     if app.rename.is_some() {
-        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+        if matches!(mouse.kind, MouseEventKind::Down(_))
+            && !RenamePrompt::contains(area, mouse.column, mouse.row)
+        {
             app.rename = None;
+            return Ok(true);
         }
-        return Ok(true);
+        return Ok(false);
     }
 
     if app.dialog.is_some() {
@@ -44,6 +49,7 @@ pub(crate) fn handle_mouse_event(
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => handle_left_down(app, mouse, area, sink),
+        MouseEventKind::Down(MouseButton::Middle) => handle_middle_down(app, mouse, area, sink),
         MouseEventKind::Down(MouseButton::Right) => handle_right_down(app, mouse, area, sink),
         MouseEventKind::Drag(MouseButton::Left) => handle_left_drag(app, mouse, area, sink),
         MouseEventKind::Up(MouseButton::Left) => handle_left_up(app, mouse, area, sink),
@@ -58,8 +64,7 @@ pub(crate) fn handle_mouse_event(
             let after = chrome_hover_target(app, area, Some((mouse.column, mouse.row)));
             Ok(before != after)
         }
-        MouseEventKind::Down(_)
-        | MouseEventKind::Drag(_)
+        MouseEventKind::Drag(_)
         | MouseEventKind::Up(_)
         | MouseEventKind::ScrollLeft
         | MouseEventKind::ScrollRight => {
@@ -99,10 +104,12 @@ fn handle_dialog_mouse(
         MouseEventKind::Moved | MouseEventKind::Drag(_) => {
             if let Some(dialog) = &mut app.dialog
                 && let Some(index) = dialog.action_at(mouse.column, mouse.row)
+                && dialog.selected != index
             {
                 dialog.selected = index;
+                return Ok(true);
             }
-            Ok(true)
+            Ok(false)
         }
         MouseEventKind::Down(_) => {
             app.dialog = None;
@@ -140,11 +147,15 @@ fn handle_menu_mouse(
         }
         MouseEventKind::Moved | MouseEventKind::Drag(_) => {
             if let Some(menu) = &mut app.menu {
-                menu.selected = menu
+                let next = menu
                     .item_at(mouse.column, mouse.row)
                     .filter(|&idx| menu.items[idx].enabled && menu.items[idx].action.is_some());
+                if menu.selected != next {
+                    menu.selected = next;
+                    return Ok(true);
+                }
             }
-            Ok(true)
+            Ok(false)
         }
         MouseEventKind::ScrollUp => {
             if let Some(menu) = &mut app.menu
@@ -211,6 +222,10 @@ fn handle_left_down(
                 }
             }
         }
+        HitRegion::DockWindowOverflow => {
+            let anchor = dock_overflow_anchor_x(app);
+            app.open_window_overflow_menu(area, anchor);
+        }
         HitRegion::WindowClose(id) => {
             request_close_window(app, id, area, sink)?;
         }
@@ -227,8 +242,12 @@ fn handle_left_down(
                 desktop_rows: area.height,
             })?;
         }
+        HitRegion::WindowScrollReset(id) => {
+            sink.send(&ClientMessage::FocusWindow { id })?;
+            sink.send(&ClientMessage::ResetScroll { id })?;
+        }
         HitRegion::WindowTitleBar(id) => {
-            if register_double_click(app, ClickTarget::TitleBar(id)) {
+            if register_double_click(app, ClickTarget::TitleBar(id), (mouse.column, mouse.row)) {
                 sink.send(&ClientMessage::ToggleMaximize {
                     id,
                     desktop_cols: area.width,
@@ -244,6 +263,8 @@ fn handle_left_down(
                         start_mouse_x: mouse.column,
                         start_mouse_y: mouse.row,
                         orig_rect: win.rect,
+                        was_maximized: win.maximized,
+                        restore_rect: win.restore_rect,
                         moved: false,
                     });
                 }
@@ -285,7 +306,7 @@ fn handle_left_down(
                     sink.send(&ClientMessage::FocusDesktop)?;
                     app.desktop_selected = None;
                 }
-                if register_double_click(app, ClickTarget::Desktop) {
+                if register_double_click(app, ClickTarget::Desktop, (mouse.column, mouse.row)) {
                     let w = (area.width * 60 / 100).max(MIN_WINDOW_WIDTH);
                     let h =
                         (area.height.saturating_sub(DOCK_HEIGHT) * 65 / 100).max(MIN_WINDOW_HEIGHT);
@@ -328,23 +349,42 @@ fn handle_hint_click(
                 sink.send(&msg)?;
             }
         }
-        HintAction::NextSpace => {
-            if let Some(id) = neighbouring_space(&app.snapshot, 1) {
-                app.desktop_selected = None;
-                sink.send(&ClientMessage::SwitchSpace { id })?;
-            }
-        }
         HintAction::CloseSelected => {
-            let target = app
+            if let Some(id) = app
                 .desktop_selected
                 .filter(|id| app.space_windows().iter().any(|w| w.id == *id))
-                .or_else(|| app.topmost_in_active_space());
-            if let Some(id) = target {
+            {
                 request_close_window(app, id, area, sink)?;
             }
         }
     }
     Ok(())
+}
+
+fn handle_middle_down(
+    app: &mut ClientApp,
+    mouse: MouseEvent,
+    area: Rect,
+    sink: &impl MessageSink,
+) -> Result<bool> {
+    match app.hit_test(mouse.column, mouse.row, area) {
+        HitRegion::DockWindowItem(id) => {
+            request_close_window(app, id, area, sink)?;
+            Ok(true)
+        }
+        HitRegion::DockSpaceChip(id) => {
+            if app.snapshot.spaces.len() > 1 {
+                request_close_space(app, id, area, sink)?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        HitRegion::WindowClient { .. } => {
+            forward_mouse_to_pane(app, mouse, area, sink)?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn handle_right_down(
@@ -361,6 +401,10 @@ fn handle_right_down(
         HitRegion::DockWindowItem(id) => {
             let anchor = dock_anchor_x(app, DockItemAction::Window(id));
             app.open_pill_menu(id, area, anchor);
+        }
+        HitRegion::DockWindowOverflow => {
+            let anchor = dock_overflow_anchor_x(app);
+            app.open_window_overflow_menu(area, anchor);
         }
         HitRegion::WindowTitleBar(id) => {
             if app.window(id).is_some() {
@@ -392,13 +436,23 @@ fn handle_left_drag(
     area: Rect,
     sink: &impl MessageSink,
 ) -> Result<bool> {
+    let desktop_cols = if area.width > 0 {
+        area.width
+    } else {
+        app.snapshot.desktop_cols
+    };
+    let desktop_rows = if area.height > 0 {
+        area.height
+    } else {
+        app.snapshot.desktop_rows
+    };
     if let Some(drag) = &mut app.drag {
-        let moved = drag.mark_moved_if(mouse.column, mouse.row);
+        let moved = drag.mark_moved_if(mouse.column, mouse.row, desktop_cols, desktop_rows);
         if moved {
             let id = drag.id();
-            let is_resize = matches!(drag, DragState::Resize { .. });
+            let is_resize = drag.is_resizing();
             if let Some(win) = app.window(id) {
-                let rect = app.effective_rect(win);
+                let rect = app.effective_rect(win, area);
                 app.set_local_rect(id, rect);
                 let now = Instant::now();
                 let due = app
@@ -426,7 +480,7 @@ fn handle_left_up(
         if drag.moved() {
             let id = drag.id();
             if let Some(win) = app.window(id) {
-                let new_rect = app.effective_rect(win);
+                let new_rect = app.effective_rect(win, area);
                 app.set_local_rect(id, new_rect);
                 sink.send(&ClientMessage::MoveResizeWindow { id, rect: new_rect })?;
             }
@@ -485,12 +539,19 @@ fn forward_mouse_to_pane(
     Ok(())
 }
 
-fn register_double_click(app: &mut ClientApp, target: ClickTarget) -> bool {
+fn register_double_click(app: &mut ClientApp, target: ClickTarget, point: (u16, u16)) -> bool {
     let now = Instant::now();
-    let is_double = app.last_click.is_some_and(|(prev, t)| {
-        prev == target && now.duration_since(t) < Duration::from_millis(DOUBLE_CLICK_MS)
+    let is_double = app.last_click.is_some_and(|(prev, (px, py), t)| {
+        prev == target
+            && point.0.abs_diff(px) <= 1
+            && point.1.abs_diff(py) <= 1
+            && now.duration_since(t) < Duration::from_millis(DOUBLE_CLICK_MS)
     });
-    app.last_click = Some((target, now));
+    app.last_click = if is_double {
+        None
+    } else {
+        Some((target, point, now))
+    };
     is_double
 }
 
@@ -498,6 +559,14 @@ fn dock_anchor_x(app: &ClientApp, action: DockItemAction) -> u16 {
     app.dock_items
         .iter()
         .find(|i| i.action == action)
+        .map(|i| i.x)
+        .unwrap_or(1)
+}
+
+fn dock_overflow_anchor_x(app: &ClientApp) -> u16 {
+    app.dock_items
+        .iter()
+        .find(|i| matches!(i.action, DockItemAction::WindowOverflow(_)))
         .map(|i| i.x)
         .unwrap_or(1)
 }
@@ -516,10 +585,15 @@ pub(crate) fn chrome_hover_target(
         HitRegion::WindowClose(id) => Some(ChromeHoverTarget::WindowClose(id)),
         HitRegion::WindowMinimize(id) => Some(ChromeHoverTarget::WindowMinimize(id)),
         HitRegion::WindowMaximize(id) => Some(ChromeHoverTarget::WindowMaximize(id)),
+        HitRegion::WindowScrollReset(id) => Some(ChromeHoverTarget::WindowScrollReset(id)),
+        HitRegion::WindowResizeEdge { id, edges } => {
+            Some(ChromeHoverTarget::WindowResizeEdge(id, edges))
+        }
         HitRegion::DockMenuButton => Some(ChromeHoverTarget::DockMenu),
         HitRegion::DockSpaceChip(id) => Some(ChromeHoverTarget::DockSpace(id)),
         HitRegion::DockNewSpace => Some(ChromeHoverTarget::DockNewSpace),
         HitRegion::DockWindowItem(id) => Some(ChromeHoverTarget::DockWindow(id)),
+        HitRegion::DockWindowOverflow => Some(ChromeHoverTarget::DockWindowOverflow),
         HitRegion::DesktopHint(action) => Some(ChromeHoverTarget::DesktopHint(action)),
         _ => None,
     }

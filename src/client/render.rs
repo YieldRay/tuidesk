@@ -1,11 +1,16 @@
 //! Drawing of the desktop, windows, dock, and modal overlays onto a `ratatui` buffer.
 
 use crate::client::app::ClientApp;
-use crate::client::dock::{dock_label, has_duplicate_titles, space_chip_label};
-use crate::client::model::{
-    ButtonStyle, ConfirmDialog, DockItemAction, HintAction, HintCard, HintRow, MenuRow, MenuState,
-    NATIVE_BUTTON_STYLE, RenamePrompt, button_columns,
+use crate::client::dock::{
+    dock_divider_columns, dock_label, dock_session_badge, has_duplicate_titles,
+    overflow_pill_label, space_chip_label,
 };
+use crate::client::model::{
+    ButtonStyle, ChromeHoverTarget, ConfirmDialog, DockItemAction, HintAction, HintCard, HintRow,
+    MenuRow, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_columns,
+    scrollback_badge_layout,
+};
+use crate::client::mouse::chrome_hover_target;
 use crate::client::text::{display_width, truncate_display_width};
 use crate::client::{ACCENT, CHROME_TOP, DOCK_MENU_LABEL, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
 use crate::protocol::{CellColor, DOCK_HEIGHT, RectDto, WindowSnapshot};
@@ -84,16 +89,35 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     let visible = app.visible_space_windows();
     let no_visible_windows = visible.is_empty();
 
+    let hovered_resize =
+        if app.drag.is_none() && app.menu.is_none() && app.dialog.is_none() && app.rename.is_none()
+        {
+            match chrome_hover_target(app, area, app.hover_point) {
+                Some(ChromeHoverTarget::WindowResizeEdge(id, edges)) => Some((id, edges)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
     for win in visible {
         let is_focused = app.snapshot.focused_window() == Some(win.id);
-        let rect = app.effective_rect(win);
+        let is_dragging = app.is_window_dragging(win.id);
+        let is_resizing = app.is_window_resizing(win.id);
+        let rect = app.effective_rect(win, area);
+        let hover_edges = hovered_resize
+            .filter(|(id, _)| *id == win.id)
+            .map(|(_, edges)| edges);
         render_window(
             buf,
             area,
             win,
             rect,
             is_focused,
+            is_dragging,
+            is_resizing,
             app.hover_point,
+            hover_edges,
             NATIVE_BUTTON_STYLE,
         );
     }
@@ -121,37 +145,35 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
 /// Shortcuts the desktop actually honours in each empty-desktop state.
 pub(crate) fn desktop_hint_entries(
     no_windows: bool,
-    multiple_spaces: bool,
+    has_selection: bool,
 ) -> Vec<(&'static str, &'static str, HintAction)> {
-    let mut entries: Vec<(&'static str, &'static str, HintAction)> = if no_windows {
+    if no_windows {
         vec![
             ("n", "New window", HintAction::NewWindow),
             ("m", "Menu", HintAction::OpenMenu),
             ("q", "Detach", HintAction::Detach),
         ]
     } else {
-        vec![
+        let mut entries = vec![
             ("← →", "Select window", HintAction::SelectWindow),
             ("Enter", "Focus / restore", HintAction::ActivateWindow),
-            ("Delete", "Close selected", HintAction::CloseSelected),
-            ("n", "New window", HintAction::NewWindow),
-            ("m", "Menu", HintAction::OpenMenu),
-            ("q", "Detach", HintAction::Detach),
-        ]
-    };
-    if multiple_spaces {
-        entries.insert(0, ("1–9", "Switch space", HintAction::NextSpace));
+        ];
+        if has_selection {
+            entries.push(("Delete", "Close selected", HintAction::CloseSelected));
+        }
+        entries.push(("n", "New window", HintAction::NewWindow));
+        entries.push(("m", "Menu", HintAction::OpenMenu));
+        entries.push(("q", "Detach", HintAction::Detach));
+        entries
     }
-    entries
 }
 
 pub(crate) fn layout_hint_card(
     no_windows: bool,
-    multiple_spaces: bool,
+    has_selection: bool,
     area: Rect,
 ) -> Option<HintCard> {
-    const FOOTER: &str = "Right-click the desktop for the menu";
-    let entries = desktop_hint_entries(no_windows, multiple_spaces);
+    let entries = desktop_hint_entries(no_windows, has_selection);
 
     let key_width = entries
         .iter()
@@ -163,11 +185,10 @@ pub(crate) fn layout_hint_card(
         .map(|(_, label, _)| display_width(label))
         .max()
         .unwrap_or(0);
-    let width = (key_width + text_width + 8)
-        .max(display_width(FOOTER) + 4)
-        .max(30)
+    let width = (key_width + text_width + 6)
+        .max(24)
         .min(area.width.saturating_sub(2));
-    let height = entries.len() as u16 + 6;
+    let height = entries.len() as u16 + 2;
     let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
     if height >= desktop_h || width < 12 {
         return None;
@@ -180,13 +201,12 @@ pub(crate) fn layout_hint_card(
         y,
         width,
         height,
-        footer: FOOTER,
         key_width,
         rows: entries
             .iter()
             .enumerate()
             .map(|(index, (key, label, action))| HintRow {
-                y: y + 3 + index as u16,
+                y: y + 1 + index as u16,
                 key,
                 label,
                 action: *action,
@@ -201,16 +221,9 @@ pub(crate) fn render_desktop_hint(buf: &mut Buffer, card: &HintCard, hover: Opti
     let border_style = Style::default().add_modifier(Modifier::DIM);
     draw_rounded_box(buf, card.x, card.y, right, bottom, border_style, false);
 
-    buf.set_string(
-        card.x + 2,
-        card.y + 1,
-        "Desktop",
-        Style::default().add_modifier(Modifier::BOLD),
-    );
-
     for row_def in &card.rows {
         let row = row_def.y;
-        if row >= bottom.saturating_sub(2) {
+        if row >= bottom.saturating_sub(1) {
             break;
         }
         let hovered =
@@ -245,23 +258,19 @@ pub(crate) fn render_desktop_hint(buf: &mut Buffer, card: &HintCard, hover: Opti
             label_style,
         );
     }
-
-    let footer_row = bottom.saturating_sub(2);
-    buf.set_string(
-        card.x + 2,
-        footer_row,
-        truncate_display_width(card.footer, card.width.saturating_sub(4) as usize),
-        Style::default().add_modifier(Modifier::DIM),
-    );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_window(
     buf: &mut Buffer,
     desktop: Rect,
     win: &WindowSnapshot,
     rect: RectDto,
     focused: bool,
+    dragging: bool,
+    resizing: bool,
     hover: Option<(u16, u16)>,
+    hovered_resize: Option<ResizeEdges>,
     style: ButtonStyle,
 ) {
     let max_y = desktop.height.saturating_sub(DOCK_HEIGHT);
@@ -277,17 +286,79 @@ pub(crate) fn render_window(
         return;
     }
 
-    // Borders use the terminal's default foreground; focus is conveyed with weight.
-    let border_style = if focused {
+    // Active drag/resize highlights the border in ACCENT; otherwise focus is conveyed with weight.
+    let border_style = if dragging {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else if focused {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::DIM)
     };
     draw_rounded_box(buf, rect.x, rect.y, right, bottom, border_style, true);
 
+    if let Some(edges) = hovered_resize {
+        highlight_resize_edges(buf, rect.x, rect.y, right, bottom, edges);
+    }
+
     render_window_controls(buf, win, rect, focused, hover, style);
-    render_window_title_pill(buf, win, rect, right, width, focused, style);
+    render_window_title_pill(buf, win, rect, right, width, focused, dragging, style);
+    render_window_scrollback_badge(buf, desktop, win, rect, hover);
     render_window_cells(buf, win, rect, width, height);
+    if resizing {
+        render_resize_dimensions_badge(buf, rect, width, height);
+    }
+}
+
+fn highlight_resize_edges(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    right: u16,
+    bottom: u16,
+    edges: ResizeEdges,
+) {
+    let highlight = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let last_x = right.saturating_sub(1);
+    let last_y = bottom.saturating_sub(1);
+
+    if edges.top && edges.left {
+        if let Some(c) = buf.cell_mut((x, y)) {
+            c.modifier.remove(Modifier::DIM);
+            c.set_style(highlight);
+        }
+        return;
+    }
+    if edges.top && edges.right {
+        if let Some(c) = buf.cell_mut((last_x, y)) {
+            c.modifier.remove(Modifier::DIM);
+            c.set_style(highlight);
+        }
+        return;
+    }
+    if edges.left {
+        for cy in y.saturating_add(1)..bottom {
+            if let Some(c) = buf.cell_mut((x, cy)) {
+                c.modifier.remove(Modifier::DIM);
+                c.set_style(highlight);
+            }
+        }
+    }
+    if edges.right {
+        for cy in y.saturating_add(1)..bottom {
+            if let Some(c) = buf.cell_mut((last_x, cy)) {
+                c.modifier.remove(Modifier::DIM);
+                c.set_style(highlight);
+            }
+        }
+    }
+    if edges.bottom {
+        for cx in x..right {
+            if let Some(c) = buf.cell_mut((cx, last_y)) {
+                c.modifier.remove(Modifier::DIM);
+                c.set_style(highlight);
+            }
+        }
+    }
 }
 
 fn render_window_controls(
@@ -345,6 +416,7 @@ fn render_window_controls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_window_title_pill(
     buf: &mut Buffer,
     win: &WindowSnapshot,
@@ -352,6 +424,7 @@ fn render_window_title_pill(
     right: u16,
     width: u16,
     focused: bool,
+    dragging: bool,
     style: ButtonStyle,
 ) {
     let pill_left = rect.x
@@ -368,7 +441,15 @@ fn render_window_title_pill(
     }
 
     let available = pill_right - pill_left;
-    let title = truncate_display_width(&win.title, available.saturating_sub(4) as usize);
+    let display_title = if win.exited {
+        match win.exit_code {
+            Some(code) if code != 0 => format!("{} [exit {}]", win.title, code),
+            _ => format!("{} [exited]", win.title),
+        }
+    } else {
+        win.title.clone()
+    };
+    let title = truncate_display_width(&display_title, available.saturating_sub(4) as usize);
     let body = format!(" {title} ");
     let body_len = display_width(&body);
     let total = body_len + 2;
@@ -377,7 +458,9 @@ fn render_window_title_pill(
         ButtonStyle::Windows => pill_left,
     };
 
-    let cap_style = if focused {
+    let cap_style = if dragging {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+    } else if focused {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::DIM)
@@ -388,7 +471,12 @@ fn render_window_title_pill(
             .set_style(cap_style);
     }
 
-    let body_style = if focused {
+    let body_style = if dragging {
+        Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::BOLD)
+    } else if focused {
         Style::default()
             .add_modifier(Modifier::REVERSED)
             .add_modifier(Modifier::BOLD)
@@ -408,6 +496,68 @@ fn render_window_title_pill(
         c.set_symbol(&TITLE_CAP_RIGHT.to_string())
             .set_style(cap_style);
     }
+}
+
+fn render_window_scrollback_badge(
+    buf: &mut Buffer,
+    desktop: Rect,
+    win: &WindowSnapshot,
+    rect: RectDto,
+    hover: Option<(u16, u16)>,
+) {
+    let Some((label, start_x, end_x, badge_row)) = scrollback_badge_layout(
+        rect,
+        win.modes.scrollback,
+        win.modes.scrollback_len,
+        desktop.width,
+        desktop.height,
+    ) else {
+        return;
+    };
+    let hovered = hover.is_some_and(|(hx, hy)| hy == badge_row && hx >= start_x && hx < end_x);
+    let badge_style = if hovered {
+        Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::BOLD)
+            .add_modifier(Modifier::UNDERLINED)
+    } else {
+        Style::default()
+            .fg(ACCENT)
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(Modifier::BOLD)
+    };
+    for x in start_x..end_x {
+        if let Some(c) = buf.cell_mut((x, badge_row)) {
+            c.reset();
+        }
+    }
+    buf.set_string(start_x, badge_row, &label, badge_style);
+}
+
+fn render_resize_dimensions_badge(buf: &mut Buffer, rect: RectDto, width: u16, height: u16) {
+    let inner_w = width.saturating_sub(2);
+    let inner_h = height.saturating_sub(CHROME_TOP + 1);
+    if inner_w == 0 || inner_h == 0 {
+        return;
+    }
+    let label = format!(" {inner_w}×{inner_h} ");
+    let badge_w = display_width(&label);
+    if badge_w > inner_w {
+        return;
+    }
+    let x = rect.x + 1 + (inner_w - badge_w) / 2;
+    let y = rect.y + CHROME_TOP + inner_h / 2;
+    let style = Style::default()
+        .fg(ACCENT)
+        .add_modifier(Modifier::REVERSED)
+        .add_modifier(Modifier::BOLD);
+    for col in x..x.saturating_add(badge_w) {
+        if let Some(c) = buf.cell_mut((col, y)) {
+            c.reset();
+        }
+    }
+    buf.set_string(x, y, &label, style);
 }
 
 fn render_window_cells(
@@ -547,10 +697,36 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
                 };
                 (dock_label(win, duplicates), style)
             }
+            DockItemAction::WindowOverflow(count) => {
+                let style = if hovered {
+                    Style::default()
+                        .fg(ACCENT)
+                        .add_modifier(Modifier::REVERSED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                };
+                (overflow_pill_label(count), style)
+            }
         };
 
         buf.set_string(item.x, bar_y, label, style);
     }
+
+    let divider_style = Style::default().add_modifier(Modifier::DIM);
+    for col in dock_divider_columns(&app.dock_items) {
+        if let Some(c) = buf.cell_mut((col, bar_y)) {
+            c.reset();
+            c.set_symbol("│").set_style(divider_style);
+        }
+    }
+
+    let items_end = app
+        .dock_items
+        .iter()
+        .map(|i| i.x.saturating_add(i.width))
+        .max()
+        .unwrap_or(0);
 
     if let Some((notice, _)) = &app.status_notice {
         let text = truncate_display_width(notice, area.width.saturating_sub(4) as usize);
@@ -562,6 +738,17 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, app: &ClientApp) {
             text,
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         );
+    } else if let Some(badge) = dock_session_badge(&app.snapshot) {
+        let badge_w = display_width(&badge);
+        if badge_w > 0 && items_end.saturating_add(3).saturating_add(badge_w) < area.width {
+            let x = area.width.saturating_sub(badge_w + 1);
+            buf.set_string(
+                x,
+                bar_y,
+                badge,
+                Style::default().add_modifier(Modifier::DIM),
+            );
+        }
     }
 
     if let Some(menu) = &app.menu {
@@ -603,13 +790,7 @@ pub(crate) fn render_dialog(
     );
     put(
         dialog.y + 3,
-        truncate_display_width(&dialog.line_one, inner_w),
-        Style::default(),
-        buf,
-    );
-    put(
-        dialog.y + 4,
-        truncate_display_width(&dialog.line_two, inner_w),
+        truncate_display_width(&dialog.message, inner_w),
         Style::default().add_modifier(Modifier::DIM),
         buf,
     );
@@ -647,36 +828,34 @@ pub(crate) fn render_dialog(
 }
 
 pub(crate) fn render_rename_prompt(buf: &mut Buffer, area: Rect, prompt: &RenamePrompt) {
-    let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-    let width = 44.min(area.width.saturating_sub(4)).max(24);
-    let height = 5u16;
-    if height >= desktop_h || width < 12 {
+    let Some((x, y, width, height)) = RenamePrompt::layout(area) else {
         return;
-    }
-    let x = area.width.saturating_sub(width) / 2;
-    let y = desktop_h.saturating_sub(height) / 2;
+    };
     let right = x + width;
     let bottom = y + height;
     let border_style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     draw_rounded_box(buf, x, y, right, bottom, border_style, true);
 
+    let max_field_w = width.saturating_sub(4) as usize;
     buf.set_string(
         x + 2,
         y + 1,
-        "Rename space",
+        truncate_display_width("Rename space", max_field_w),
         Style::default().add_modifier(Modifier::BOLD),
     );
-    let field = format!("> {}", prompt.buffer);
-    buf.set_string(
-        x + 2,
-        y + 2,
-        truncate_display_width(&field, width.saturating_sub(4) as usize),
-        Style::default().fg(ACCENT),
-    );
+    buf.set_string(x + 2, y + 2, "> ", Style::default().fg(ACCENT));
+    let text_budget = max_field_w.saturating_sub(2);
+    let shown = truncate_display_width(&prompt.buffer, text_budget);
+    let buffer_style = if prompt.pristine && !shown.is_empty() {
+        Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().fg(ACCENT)
+    };
+    buf.set_string(x + 4, y + 2, shown, buffer_style);
     buf.set_string(
         x + 2,
         y + 3,
-        "Enter to apply · Esc to cancel",
+        truncate_display_width("Enter · Esc", max_field_w),
         Style::default().add_modifier(Modifier::DIM),
     );
 }
@@ -753,10 +932,10 @@ pub(crate) fn render_menu(
                 let active = (hovered || selected) && !is_header && item.enabled;
                 let mut style = if is_header {
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else if item.danger {
-                    Style::default().fg(Color::Red)
                 } else if !item.enabled {
                     Style::default().add_modifier(Modifier::DIM)
+                } else if item.danger {
+                    Style::default().fg(Color::Red)
                 } else {
                     Style::default()
                 };
@@ -783,13 +962,11 @@ pub(crate) fn render_menu(
 
 pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, area: Rect, app: &ClientApp) {
     if let Some(prompt) = &app.rename {
-        let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-        let width = 44.min(area.width.saturating_sub(4)).max(24);
-        let height = 5u16;
-        if height < desktop_h && width >= 12 {
-            let x = area.width.saturating_sub(width) / 2;
-            let y = desktop_h.saturating_sub(height) / 2;
-            let cx = x + 4 + display_width(&prompt.buffer);
+        if let Some((x, y, width, _)) = RenamePrompt::layout(area) {
+            let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+            let text_budget = width.saturating_sub(6) as usize;
+            let shown = truncate_display_width(&prompt.buffer, text_budget);
+            let cx = x + 4 + display_width(&shown);
             if cx < x + width - 1 && y + 2 < desktop_h {
                 frame.set_cursor_position((cx, y + 2));
             }
@@ -805,7 +982,7 @@ pub(crate) fn place_cursor(frame: &mut ratatui::Frame<'_>, area: Rect, app: &Cli
     if win.minimized || win.exited || win.modes.hide_cursor || win.modes.scrollback > 0 {
         return;
     }
-    let rect = app.effective_rect(win);
+    let rect = app.effective_rect(win, area);
     let inner_w = rect.width.saturating_sub(2);
     let inner_h = rect.height.saturating_sub(CHROME_TOP + 1);
     if win.modes.cursor_col >= inner_w || win.modes.cursor_row >= inner_h {

@@ -1,6 +1,6 @@
 # tuidesk
 
-A terminal desktop in the spirit of [tuios](https://github.com/Gaurav-Gosain/tuios) — a TUI window manager for **macOS, Linux, and Windows**, written in Rust. Each window hosts a real PTY inside a mouse-friendly desktop with floating windows, a bottom dock, and sessions that keep running after the UI detaches.
+A persistent terminal desktop in the spirit of [tuios](https://github.com/Gaurav-Gosain/tuios) — a cross-platform TUI window manager for **macOS, Linux, and Windows**, written in Rust. Each window hosts a real PTY inside a mouse-first desktop with floating and tiled windows, virtual spaces, a bottom dock, and background sessions that survive detaching.
 
 ## Installation
 
@@ -10,11 +10,11 @@ Install from GitHub:
 cargo install --git https://github.com/YieldRay/tuidesk
 ```
 
-Or from a local checkout:
+Or install / run from a local checkout:
 
 ```bash
 cargo install --path .
-# or just run it:
+# or run directly:
 cargo run --release
 ```
 
@@ -23,113 +23,118 @@ Prebuilt binaries for Linux, macOS, and Windows are published to the rolling `v0
 ## Quick Start
 
 ```bash
-# Start (or resume) the default session
+# Start or reattach to the default session
 tuidesk
 
-# Start a named session
+# Start or reattach to a named session
 tuidesk --session work
-```
 
-The first launch opens a desktop with a single terminal window and a dock along the bottom. Everything you do — windows, spaces, layouts — is held by a background daemon, so you can detach and come back to exactly where you left off.
+# List all running sessions
+tuidesk sessions
 
-```bash
-# List spaces and windows without opening the TUI
+# Inspect spaces and windows in a session (does not start a daemon)
 tuidesk list
 
-# Stop the session daemon and terminate all of its windows
-# (asks for confirmation on a terminal; --yes skips the prompt)
+# Stop a session daemon and terminate its windows (-y / --yes skips confirmation)
 tuidesk kill
 ```
 
-### Your first minute
+The first launch opens a desktop with a single terminal window and a dock along the bottom. A background daemon owns every PTY, space, and layout, so detaching leaves your shells and running jobs alive.
 
-- **New window:** press `n` on the desktop, or double-click empty desktop space.
-- **Move a window:** drag its title bar. Double-click the title bar to maximize / restore.
-- **Resize:** drag any border or corner — the PTY resizes live as you drag.
-- **Focus:** click a window, or click its pill in the dock.
-- **Menu:** click `≡ Menu`, or press `m` / `Ctrl+B` / `Alt+Space` on the desktop.
-- **Detach:** press `q` on the desktop to leave everything running and return to your shell.
+### First Minute
+
+- **New window:** press `n` on the desktop, double-click empty desktop space, or pick a shell from `≡ Menu`.
+- **Move & maximize:** drag a title bar to move; double-click to maximize or restore; dragging a maximized title bar unmaximizes it under the cursor.
+- **Resize:** drag any border or corner — edges highlight on hover, the PTY resizes live, and a centered `cols×rows` badge shows the inner size.
+- **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right`, or open `≡ Menu` for `Tile windows (grid)` and `Cascade windows`.
+- **Scrollback:** scroll inside any window to view history; click the bottom-right `↑ N/M` badge (or type) to jump back to live output.
+- **Menu & detach:** click `≡ Menu` (or right-click empty desktop space), or press `m` / `Ctrl+B` / `Alt+Space` on the desktop; press `q` on the desktop to detach.
 
 ## Features
 
-### Floating windows, real terminals
+### Floating & Tiled Real Terminals
 
-Every window hosts a real PTY. Window chrome is a single rounded border row holding the controls and a title capsule; the terminal grid starts on the next row.
+Every window hosts a real PTY inside a single-row rounded frame using standard Unicode glyphs (`┤ title ├`), requiring no Nerd Font.
 
-- **macOS / Linux:** red/yellow/green circles on the left (close, minimize, maximize). Hovering swaps them for `⊗`, `⊖`, `⊕`. The title sits at the right of the border.
-- **Windows:** controls on the right in Windows order — minimize `-`, maximize `□` (`❐` when maximized), close `✕` — inverting on hover. The title sits at the left.
+- **Platform-native window controls:**
+  - **macOS / Linux:** red/yellow/green circles on the left (close, minimize, maximize) that swap to `⊗`, `⊖`, `⊕` on hover; title sits on the right.
+  - **Windows:** minimize `-`, maximize `□` (`❐` when maximized), and close `✕` on the right, inverting on hover; title sits on the left.
+- **Live drag & resize feedback:** active drag/resize highlights the window frame, hover highlights draggable borders/corners, and resizing shows a live `cols×rows` inner-grid overlay.
+- **Quick layouts:** snap individual windows to the left or right half, auto-tile all visible windows in a balanced grid, or cascade them.
 
-### Mouse-first desktop
+### Mouse-First Desktop
 
-- Click to focus and raise a window.
-- Drag the title bar to move; drag borders/corners to resize.
-- Scroll inside a window to browse its scrollback — or, for mouse-aware apps (`vim`, `htop`), events are forwarded to the pane. Hover motion is forwarded only when the child enabled any-event tracking (`DECSET 1003`).
-- Right-click empty desktop space (or a dock pill) for context menus.
+- Left-click to focus and raise; drag title bars to move; drag edges/corners to resize.
+- Scroll inside a window to browse up to 2,000 lines of scrollback, with a clickable `↑ N/M` badge on the bottom-right border to return to live output.
+- Mouse-aware apps (`vim`, `htop`, `tmux`) receive translated SGR, UTF-8, or X10 mouse events; hover motion is forwarded only when the app requests any-event tracking (`DECSET 1003`).
+- Right-click empty desktop space, a window title bar, a dock window pill, or a space chip for context menus.
+- Middle-click a dock window pill or space chip to close it (with the same safety confirmations as clicking close).
 
-### Multiple spaces
+### Virtual Spaces & Notifications
 
-A session holds any number of virtual desktops, each with its own windows, stacking, focus, and minimized set. Processes keep running while their space is hidden.
+A session holds any number of virtual desktops, each with its own windows, stacking order, focus, and minimized state. Processes keep running while their space is hidden.
 
-- The dock shows a chip per space plus a `+` to create one. Click to switch; right-click a chip for `Switch`, `Rename…`, `Move focused window here`, and `Close space`.
-- A chip shows `◆` when a window on that space has a foreground job, and renders dim when the space is empty.
-- Switching spaces remembers each space's focus and re-fits its PTYs to the current terminal size.
+- Click a space chip on the dock to switch, or click `+` to create a space. Right-click a chip for `Switch to this space`, `Rename…`, `Move focused window here`, and `Close space`.
+- Space chips and window pills show `◆` while a foreground job is active, and `•` when an unfocused or off-space window rings the terminal bell or finishes a background job (cleared automatically on focus).
+- Switching spaces restores per-space focus and fits windows to the current terminal dimensions.
 
-### Bottom dock
+### Bottom Dock & Scrollable Menus
 
-- `≡ Menu` opens operations: spawn any discovered shell (`$SHELL`, `/etc/shells`, PowerShell/cmd/WSL), show/hide all windows, detach, or quit the session.
-- Window pills behave like dock icons: left-click focuses (or hides a focused window), right-click opens Focus / Hide / Maximize / Move to space / Close. Only the active space's windows appear.
+- Dock groups (`≡ Menu`, space chips, and active-space window pills) are separated by subtle `│` dividers, with a right-aligned `[session]` badge for named sessions when space permits.
+- On narrow screens, overflowing windows collapse into a `+N` pill that opens a scrollable window picker showing focused (`●`), hidden (`○`), busy (`◆`), and alert (`•`) states.
+- All menus scroll vertically on compact terminals (`▲`/`▼` indicators on the border) via mouse wheel or keyboard navigation.
+- `≡ Menu` discovers available shells automatically (`$SHELL`, `/etc/shells`, PowerShell, `cmd.exe`, WSL).
 
-### Safe window lifecycle
+### Safe Window Lifecycle
 
-- Closing an idle shell's window closes it immediately.
-- Closing a window with a foreground process (`vim`, a pager, a long command) asks first: `Cancel` or `Close Anyway` (`Esc` cancels, `y` confirms).
-- When a shell exits on its own (`exit`, Ctrl+D), its window closes automatically.
-- Closing a space follows the same rule, and `Quit and close all` always confirms, reporting how many spaces and windows will be terminated.
-- The dock marks windows running a foreground job with `◆`.
+- Closing an idle shell closes immediately; closing a window with an active foreground job (`vim`, pagers, builds) prompts to confirm (`Cancel` / `Close Anyway`).
+- Clean exits (`exit`, `Ctrl+D`, exit code `0`) close their window automatically.
+- Non-zero exits keep the window open with an `[exit N]` title suffix so error output stays readable until you close it.
+- Closing a non-empty space or choosing `Quit and close all` (when windows are open) asks for confirmation with the affected counts.
 
-### Persistent sessions
+### Persistent & Theme-Independent
 
-Closing or detaching the TUI leaves the daemon and every PTY child alive. Re-running `tuidesk` reattaches and restores all spaces, window positions, sizes, minimized states, per-space focus, and terminal screen buffers.
-
-### Theme independent
-
-No UI surface paints a background colour. Windows, menus, dialogs, and the dock use your terminal's own background, and selection/focus states use reverse video, bold, dim, and your palette's ANSI colours — so light and dark themes both look right.
+- Detaching leaves the daemon and all child PTYs running; re-running `tuidesk` restores spaces, window geometry, minimized states, focus, and terminal buffers.
+- No UI chrome paints opaque background colors — windows, menus, dialogs, and the dock inherit your terminal's own background and ANSI palette, working cleanly on both light and dark themes.
 
 ## Keyboard
 
-A **focused window owns the keyboard** — every keystroke is encoded for its terminal.
+A **focused window owns the keyboard** — every keystroke and paste is forwarded directly to its PTY so terminal applications keep their full keybindings.
 
-**Desktop** (click empty space, choose `Focus desktop`, or minimize every window):
+### Desktop Route
+
+Active when no window is focused (click empty desktop space, pick `Focus desktop`, or minimize all windows). An empty desktop also displays a clickable shortcut card.
 
 | Key | Action |
 | --- | --- |
-| `←` / `→` (or `h` / `l`) | Select a window pill |
-| `Enter` | Focus or restore the selection |
-| `Delete` | Close the selection |
+| `←` / `→` or `h` / `l` | Select a window pill |
+| `Enter` | Focus or restore the selected window |
+| `Delete` / `Backspace` | Close the selected window |
+| `Tab` | Focus the most recent window in the active space |
 | `n` | New terminal window |
-| `1` … `9` | Switch to that space |
+| `1` … `9` | Switch to space 1–9 |
 | `[` / `]` | Previous / next space |
 | `m`, `Ctrl+B`, `Alt+Space` | Open the session menu |
-| `Tab` | Focus the most recent window |
-| `Esc` | Clear the selection |
-| `q` | Detach, leaving processes alive |
+| `Esc` | Clear window selection |
+| `q` | Detach (leave daemon and windows running) |
 
-**Modal states:**
+### Modal Routes
 
-- **Menu:** `↑` / `↓` move, `Enter` activates, `Esc` dismisses.
-- **Close confirmation:** `↑` / `↓` or `Tab` choose, `Enter` activates, `Esc` cancels, `y` / `n` answer directly.
-
-An empty desktop shows a clickable reference card of the shortcuts that currently apply.
+| Modal | Keys |
+| --- | --- |
+| **Menu** | `↑` / `↓` or `k` / `j` move, `PageUp` / `PageDown` scroll, `Home` / `End` jump, `Enter` activate, `Esc` dismiss |
+| **Rename space** | First typed character or paste replaces the highlighted name; `←` / `→` keep text for editing, `Backspace` delete char, `Ctrl+W` delete word, `Ctrl+U` clear, `Enter` apply, `Esc` cancel |
+| **Confirmation dialog** | `↑` / `↓`, `←` / `→`, or `Tab` switch choice, `Enter` confirm selection, `y` / `n` answer directly, `Esc` cancel |
 
 ## Nesting
 
-`tuidesk` runs fine inside one of its own windows — rendering, mouse events, and keystrokes all pass through the layers. Give the inner instance its own session, otherwise it connects to the outer daemon and both views show the same windows:
+`tuidesk` can run inside one of its own windows. Give the inner instance a separate session name so it runs its own daemon instead of attaching to the outer session:
 
 ```bash
 tuidesk --session inner
 ```
 
-`Ctrl+B` is delivered to the focused pane, so a nested `tuidesk` receives it as its own prefix. If the outer menu is open, `Ctrl+B` closes it and forwards the prefix.
+Because focused windows forward all keys directly, `Ctrl+B` reaches the inner instance normally. If the outer menu is open, `Ctrl+B` dismisses it and forwards `Ctrl+B` to the focused pane.
 
 ## CLI Reference
 
@@ -137,14 +142,15 @@ tuidesk --session inner
 tuidesk [OPTIONS] [COMMAND]
 
 Options:
-  -s, --session <NAME>   Session to attach to or create [default: default]
-  -h, --help             Print help
-  -V, --version          Print version
+  -s, --session <SESSION>  Session name to attach to or create [default: default]
+  -h, --help               Print help
+  -V, --version            Print version
 
 Commands:
-  list                   List active windows in the session
-  kill                   Stop the session daemon and terminate its windows
-      --yes              Skip the kill confirmation prompt
+  list                     List active windows in the session
+  sessions                 List all active sessions
+  kill                     Stop the background daemon and terminate all windows
+      -y, --yes            Skip the confirmation prompt
 ```
 
-State lives in a private per-user directory (`$XDG_RUNTIME_DIR/tuidesk` when available, otherwise `/tmp/tuidesk-<uid>` on Unix). Override it with the `TUIDESK_STATE_DIR` environment variable.
+Session sockets and locks live in a private per-user directory (`$XDG_RUNTIME_DIR/tuidesk` when available, otherwise `/tmp/tuidesk-<uid>` on Unix, or the local application data directory on Windows). Set `TUIDESK_STATE_DIR` to override this path.

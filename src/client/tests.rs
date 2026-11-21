@@ -1,24 +1,30 @@
 use crate::client::app::{ClientApp, neighbouring_space};
-use crate::client::dock::layout_dock_items;
-use crate::client::geometry::compute_resized_rect;
-use crate::client::keyboard::{handle_key_event, handle_paste};
-use crate::client::model::{
-    ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, HintAction, HitRegion, KeyRoute,
-    MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges, button_columns,
+use crate::client::dock::{
+    dock_divider_columns, dock_label, layout_dock_items, overflow_pill_label, space_chip_label,
 };
-use crate::client::mouse::handle_mouse_event;
+use crate::client::geometry::{
+    cascade_rects, compute_resized_rect, tile_grid_rects, tile_half_rect,
+};
+use crate::client::keyboard::{dispatch_menu_action, handle_key_event, handle_paste};
+use crate::client::model::{
+    ButtonStyle, ChromeHoverTarget, ConfirmDialog, ConfirmTarget, DockItemAction, HintAction,
+    HitRegion, KeyRoute, MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges, TileSide,
+    button_columns, scrollback_badge_layout,
+};
+use crate::client::mouse::{chrome_hover_target, handle_mouse_event};
 use crate::client::render::{
-    desktop_hint_entries, layout_hint_card, render_dialog, render_menu, render_window,
+    desktop_hint_entries, layout_hint_card, render_desktop, render_dialog, render_dock,
+    render_menu, render_rename_prompt, render_window,
 };
 use crate::client::runtime::{MessageSink, apply_confirm_target, close_needs_confirmation};
-use crate::client::{TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
+use crate::client::{ACCENT, DOCK_MENU_LABEL, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
 use crate::protocol::{
     CellColor, CellSnapshot, ClientMessage, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseEncoding,
     MouseMode, RectDto, SessionSnapshot, ShellInfo, SpaceSnapshot, TerminalModes, WindowId,
     WindowSnapshot,
 };
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -87,6 +93,7 @@ fn sample_window(id: WindowId, rect: RectDto, z_order: u64, minimized: bool) -> 
         exited: false,
         exit_code: None,
         busy: false,
+        has_alert: false,
         rows: rect.height.saturating_sub(2),
         cols: rect.width.saturating_sub(2),
         cells: Vec::new(),
@@ -96,6 +103,7 @@ fn sample_window(id: WindowId, rect: RectDto, z_order: u64, minimized: bool) -> 
 
 fn sample_snapshot(windows: Vec<WindowSnapshot>) -> SessionSnapshot {
     SessionSnapshot {
+        session_name: "default".to_string(),
         desktop_cols: 120,
         desktop_rows: 36,
         active_space: 1,
@@ -105,6 +113,7 @@ fn sample_snapshot(windows: Vec<WindowSnapshot>) -> SessionSnapshot {
             focused_window: windows.last().map(|w| w.id),
             window_count: windows.len() as u16,
             busy_count: 0,
+            alert_count: 0,
         }],
         available_shells: vec![ShellInfo {
             name: "zsh".into(),
@@ -388,6 +397,7 @@ fn two_space_snapshot() -> SessionSnapshot {
     );
     second.space = 2;
     SessionSnapshot {
+        session_name: "default".to_string(),
         desktop_cols: 120,
         desktop_rows: 36,
         active_space: 1,
@@ -398,6 +408,7 @@ fn two_space_snapshot() -> SessionSnapshot {
                 focused_window: Some(1),
                 window_count: 1,
                 busy_count: 0,
+                alert_count: 0,
             },
             SpaceSnapshot {
                 id: 2,
@@ -405,6 +416,7 @@ fn two_space_snapshot() -> SessionSnapshot {
                 focused_window: Some(2),
                 window_count: 1,
                 busy_count: 1,
+                alert_count: 0,
             },
         ],
         available_shells: vec![ShellInfo {
@@ -485,23 +497,17 @@ fn desktop_hint_lists_only_the_shortcuts_that_work() {
     assert!(empty.iter().any(|(key, _, _)| *key == "n"));
     assert!(empty.iter().any(|(key, _, _)| *key == "m"));
     assert!(!empty.iter().any(|(key, _, _)| *key == "Enter"));
-    assert!(
-        !empty
-            .iter()
-            .any(|(_, _, action)| *action == HintAction::NextSpace)
-    );
+    assert!(!empty.iter().any(|(key, _, _)| *key == "Delete"));
 
-    let with_spaces = desktop_hint_entries(true, true);
-    assert!(
-        with_spaces
-            .iter()
-            .any(|(_, _, action)| *action == HintAction::NextSpace)
-    );
+    // Minimized windows without selection omit Delete so clicking cannot silently close a window.
+    let hidden_unselected = desktop_hint_entries(false, false);
+    assert!(hidden_unselected.iter().any(|(key, _, _)| *key == "Enter"));
+    assert!(!hidden_unselected.iter().any(|(key, _, _)| *key == "Delete"));
+    assert!(hidden_unselected.iter().any(|(key, _, _)| *key == "q"));
 
-    let hidden = desktop_hint_entries(false, false);
-    assert!(hidden.iter().any(|(key, _, _)| *key == "Enter"));
-    assert!(hidden.iter().any(|(key, _, _)| *key == "Delete"));
-    assert!(hidden.iter().any(|(key, _, _)| *key == "q"));
+    // Selecting a minimized window exposes Delete.
+    let hidden_selected = desktop_hint_entries(false, true);
+    assert!(hidden_selected.iter().any(|(key, _, _)| *key == "Delete"));
 }
 
 #[test]
@@ -522,16 +528,20 @@ fn hint_card_rows_are_clickable_targets() {
         card.action_at(card.x + 4, card.rows[2].y),
         Some(HintAction::Detach)
     );
-    // Borders and the title row are not actions.
+    // Borders are not actions.
     assert_eq!(card.action_at(card.x, card.rows[0].y), None);
-    assert_eq!(card.action_at(card.x + 4, card.y + 1), None);
+    assert_eq!(card.action_at(card.x + 4, card.y), None);
 
-    // Hidden windows expose selection, activation and closing too.
+    // Hidden windows expose selection and activation; CloseSelected appears once selected.
     let card = layout_hint_card(false, false, area).expect("hint card fits");
     let actions: Vec<HintAction> = card.rows.iter().map(|row| row.action).collect();
     assert!(actions.contains(&HintAction::SelectWindow));
     assert!(actions.contains(&HintAction::ActivateWindow));
-    assert!(actions.contains(&HintAction::CloseSelected));
+    assert!(!actions.contains(&HintAction::CloseSelected));
+
+    let card_selected = layout_hint_card(false, true, area).expect("hint card fits");
+    let selected_actions: Vec<HintAction> = card_selected.rows.iter().map(|r| r.action).collect();
+    assert!(selected_actions.contains(&HintAction::CloseSelected));
 
     // The client hit test routes clicks on the card to the desktop hint region.
     let mut win = sample_window(
@@ -611,7 +621,18 @@ fn render_title_row(style: ButtonStyle) -> String {
     ];
     let area = Rect::new(0, 0, 60, 14);
     let mut buffer = Buffer::empty(area);
-    render_window(&mut buffer, area, &win, win.rect, true, None, style);
+    render_window(
+        &mut buffer,
+        area,
+        &win,
+        win.rect,
+        true,
+        false,
+        false,
+        None,
+        None,
+        style,
+    );
     (0..50)
         .map(|x| buffer[(x, 0)].symbol().to_string())
         .collect()
@@ -687,6 +708,9 @@ fn a_higher_window_erases_the_lower_windows_title_pill() {
         &lower,
         lower.rect,
         false,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -696,6 +720,9 @@ fn a_higher_window_erases_the_lower_windows_title_pill() {
         &upper,
         upper.rect,
         true,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -751,6 +778,9 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         &lower,
         lower.rect,
         false,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -760,6 +790,9 @@ fn overlapping_window_leaves_no_stale_modifiers() {
         &upper,
         upper.rect,
         true,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -991,7 +1024,7 @@ fn quitting_the_session_asks_first() {
     assert_eq!(dialog.target, ConfirmTarget::QuitAll);
     assert_eq!(dialog.heading, "Quit tuidesk?");
     assert_eq!(dialog.confirm_label, "Quit Anyway");
-    assert!(dialog.line_one.contains("2 spaces"));
+    assert!(dialog.message.contains("2 spaces"));
     assert_eq!(dialog.selected, ConfirmDialog::CANCEL);
 
     // Confirming only sets the quit flags; nothing is sent to the daemon yet.
@@ -1067,7 +1100,7 @@ fn closing_a_non_empty_space_asks_first() {
     let dialog = app.dialog.as_ref().unwrap();
     assert_eq!(dialog.target, ConfirmTarget::Space(2));
     assert!(dialog.heading.contains("build"));
-    assert!(dialog.line_one.contains('3'));
+    assert!(dialog.message.contains('3'));
     assert_eq!(dialog.selected, ConfirmDialog::CANCEL);
     assert_eq!(
         dialog.action_at(dialog.x + 2, dialog.item_row(ConfirmDialog::CONFIRM)),
@@ -1250,6 +1283,9 @@ fn default_color_reverse_video_is_preserved() {
         &win,
         win.rect,
         true,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -1305,6 +1341,9 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
         &lower,
         lower.rect,
         false,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -1314,6 +1353,9 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
         &upper,
         upper.rect,
         true,
+        false,
+        false,
+        None,
         None,
         NATIVE_BUTTON_STYLE,
     );
@@ -1348,7 +1390,9 @@ fn paste_is_routed_by_modal_state_not_just_window_focus() {
     app.open_rename_prompt(1);
     handle_paste(&mut app, "BUILD\n\x07", &sink).unwrap();
     assert!(sink.take().is_empty());
-    assert!(app.rename.as_ref().unwrap().buffer.ends_with("BUILD"));
+    let prompt = app.rename.as_ref().unwrap();
+    assert_eq!(prompt.buffer, "BUILD");
+    assert!(!prompt.pristine);
 
     // Confirmation dialog swallows paste completely.
     app.rename = None;
@@ -1394,6 +1438,7 @@ fn rename_prompt_accepts_shifted_uppercase_characters() {
     let sink = MockSink::default();
     let mut app = ClientApp::new(two_space_snapshot());
     app.open_rename_prompt(1);
+    assert!(app.rename.as_ref().unwrap().pristine);
     for ch in "BUILD".chars() {
         handle_key_event(
             &mut app,
@@ -1403,7 +1448,9 @@ fn rename_prompt_accepts_shifted_uppercase_characters() {
         )
         .unwrap();
     }
-    assert!(app.rename.as_ref().unwrap().buffer.ends_with("BUILD"));
+    let prompt = app.rename.as_ref().unwrap();
+    assert_eq!(prompt.buffer, "BUILD");
+    assert!(!prompt.pristine);
     handle_key_event(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1416,7 +1463,7 @@ fn rename_prompt_accepts_shifted_uppercase_characters() {
         sink.take(),
         vec![ClientMessage::RenameSpace {
             id: 1,
-            name: "1BUILD".to_string(),
+            name: "BUILD".to_string(),
         }]
     );
 }
@@ -1438,15 +1485,23 @@ fn menu_separators_occupy_their_own_rows_and_align_with_hit_testing() {
     app.open_title_menu(1, area, (10, 2));
     let menu = app.menu.as_ref().unwrap();
     // Title menu has no headers, so the separator before Close gets its own row:
-    // Hide (0), Maximize (1), [sep], Close (2) => 4 content rows + 2 border rows = 6.
-    assert_eq!(menu.height(), 6);
+    // Hide (0), Maximize (1), Tile left (2), Tile right (3), [sep], Close (4) => 6 content rows + 2 border rows = 8.
+    assert_eq!(menu.height(), 8);
     let hide_y = menu.visible_row_y(0).unwrap();
     let max_y = menu.visible_row_y(1).unwrap();
-    let close_y = menu.visible_row_y(2).unwrap();
+    let tile_left_y = menu.visible_row_y(2).unwrap();
+    let tile_right_y = menu.visible_row_y(3).unwrap();
+    let close_y = menu.visible_row_y(4).unwrap();
     assert_eq!(max_y, hide_y + 1);
-    assert_eq!(close_y, max_y + 2, "separator occupies a dedicated row");
+    assert_eq!(tile_left_y, max_y + 1);
+    assert_eq!(tile_right_y, tile_left_y + 1);
+    assert_eq!(
+        close_y,
+        tile_right_y + 2,
+        "separator occupies a dedicated row"
+    );
 
-    let sep_y = max_y + 1;
+    let sep_y = tile_right_y + 1;
     assert_eq!(menu.item_at(menu.x + 2, sep_y), None);
     assert_eq!(menu.action_at(menu.x + 2, sep_y), None);
     assert_eq!(
@@ -1582,7 +1637,18 @@ fn wide_unicode_titles_align_title_caps_and_dock_bounds() {
 
     let area = Rect::new(0, 0, 80, 20);
     let mut buf = Buffer::empty(area);
-    render_window(&mut buf, area, &win, win.rect, true, None, ButtonStyle::Mac);
+    render_window(
+        &mut buf,
+        area,
+        &win,
+        win.rect,
+        true,
+        false,
+        false,
+        None,
+        None,
+        ButtonStyle::Mac,
+    );
 
     // Title pill right cap must sit at col 37 (width 40 - 3) with no overlap or gap.
     assert_eq!(buf[(37, 0)].symbol(), TITLE_CAP_RIGHT.to_string());
@@ -1660,5 +1726,1239 @@ fn cached_cells_are_not_reused_when_window_dimensions_change() {
     assert!(
         app.snapshot.windows[0].cells.is_empty(),
         "stale cells with mismatched grid dimensions must not be reused"
+    );
+}
+
+#[test]
+fn dock_labels_show_alert_marker_when_not_busy() {
+    use crate::client::dock::{dock_label, space_chip_label};
+
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 30,
+            height: 10,
+        },
+        1,
+        false,
+    );
+    win.title = "zsh".to_string();
+    assert_eq!(dock_label(&win, false), " zsh ");
+
+    win.has_alert = true;
+    assert_eq!(dock_label(&win, false), " • zsh ");
+
+    // Busy indicator takes precedence over alert indicator.
+    win.busy = true;
+    assert_eq!(dock_label(&win, false), " ◆ zsh ");
+
+    let mut space = SpaceSnapshot {
+        id: 1,
+        name: "work".to_string(),
+        focused_window: None,
+        window_count: 1,
+        busy_count: 0,
+        alert_count: 0,
+    };
+    assert_eq!(space_chip_label(&space), " work ");
+
+    space.alert_count = 1;
+    assert_eq!(space_chip_label(&space), " •work ");
+
+    space.busy_count = 1;
+    assert_eq!(space_chip_label(&space), " ◆work ");
+}
+
+#[test]
+fn title_caps_use_standard_box_drawing_glyphs() {
+    assert_eq!(TITLE_CAP_LEFT, '┤');
+    assert_eq!(TITLE_CAP_RIGHT, '├');
+    let row = render_title_row(ButtonStyle::Mac);
+    assert!(row.contains('┤') && row.contains('├'));
+    assert!(!row.contains('\u{e0b6}') && !row.contains('\u{e0b4}'));
+}
+
+#[test]
+fn scrollback_badge_renders_hovers_and_clicks_to_reset() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 10,
+            y: 4,
+            width: 50,
+            height: 14,
+        },
+        1,
+        false,
+    );
+    win.modes.scrollback = 42;
+    win.modes.scrollback_len = 800;
+    win.rows = 12;
+    win.cols = 48;
+    win.cells = blank_cells(12, 48);
+
+    let (label, start_x, end_x, badge_row) =
+        scrollback_badge_layout(win.rect, 42, 800, area.width, area.height)
+            .expect("scrollback badge should fit on bottom border");
+    assert_eq!(label, " ↑ 42/800 ");
+    assert_eq!(badge_row, win.rect.y + win.rect.height - 1);
+
+    // Compact label when scrollback_len == 0.
+    let (compact_label, _, _, _) = scrollback_badge_layout(win.rect, 7, 0, area.width, area.height)
+        .expect("compact badge fits");
+    assert_eq!(compact_label, " ↑ 7 ");
+
+    // No badge at live bottom.
+    assert!(scrollback_badge_layout(win.rect, 0, 800, area.width, area.height).is_none());
+
+    let mut app = ClientApp::new(sample_snapshot(vec![win]));
+    let mut buf = Buffer::empty(area);
+    render_desktop(&mut buf, area, &app);
+
+    let rendered: String = (start_x..end_x)
+        .map(|x| buf[(x, badge_row)].symbol().to_string())
+        .collect();
+    assert_eq!(rendered, " ↑ 42/800 ");
+    assert_eq!(buf[(start_x, badge_row)].fg, ACCENT);
+    assert!(
+        buf[(start_x, badge_row)]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+
+    // Hit-test and hover recognize the badge rather than bottom resize edge.
+    assert_eq!(
+        app.hit_test(start_x + 1, badge_row, area),
+        HitRegion::WindowScrollReset(1)
+    );
+    assert_eq!(
+        chrome_hover_target(&app, area, Some((start_x + 1, badge_row))),
+        Some(ChromeHoverTarget::WindowScrollReset(1))
+    );
+
+    // Clicking the badge sends ResetScroll.
+    let sink = MockSink::default();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: start_x + 1,
+        row: badge_row,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, click, area, &sink).unwrap();
+    let sent = sink.take();
+    assert!(
+        sent.contains(&ClientMessage::ResetScroll { id: 1 }),
+        "expected ResetScroll, got {sent:?}"
+    );
+}
+
+#[test]
+fn dragging_maximized_window_unmaximizes_and_anchors_under_cursor() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 35,
+        },
+        1,
+        false,
+    );
+    win.maximized = true;
+    win.restore_rect = Some(RectDto {
+        x: 10,
+        y: 4,
+        width: 60,
+        height: 18,
+    });
+
+    let sink = MockSink::default();
+    let mut app = ClientApp::new(sample_snapshot(vec![win]));
+
+    // Press on title bar without moving does not unmaximize yet.
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 50,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, down, area, &sink).unwrap();
+    assert_eq!(
+        app.effective_rect(&app.snapshot.windows[0], area).width,
+        120
+    );
+
+    // First drag motion restores to restore_rect's dimensions anchored under the cursor.
+    let drag1 = MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 55,
+        row: 3,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, drag1, area, &sink).unwrap();
+    let r = app.effective_rect(&app.snapshot.windows[0], area);
+    assert_eq!(r.width, 60);
+    assert_eq!(r.height, 18);
+    assert_eq!(r.x, 55 - 30); // centered horizontally under cursor x=55
+    assert_eq!(r.y, 3);
+
+    // Continuing the drag moves relative to that restored anchor.
+    let drag2 = MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 65,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, drag2, area, &sink).unwrap();
+    let r2 = app.effective_rect(&app.snapshot.windows[0], area);
+    assert_eq!(r2.x, 35);
+    assert_eq!(r2.y, 6);
+    assert_eq!(r2.width, 60);
+    assert_eq!(r2.height, 18);
+
+    // Releasing sends MoveResizeWindow with the restored dragged geometry.
+    let _ = sink.take();
+    let up = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 65,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, up, area, &sink).unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::MoveResizeWindow { id: 1, rect: r2 }]
+    );
+
+    // Fallback when restore_rect is None uses ~2/3 of desktop dimensions.
+    let mut win_no_restore = sample_window(
+        2,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 35,
+        },
+        1,
+        false,
+    );
+    win_no_restore.maximized = true;
+    win_no_restore.restore_rect = None;
+    let mut app2 = ClientApp::new(sample_snapshot(vec![win_no_restore]));
+    handle_mouse_event(&mut app2, down, area, &sink).unwrap();
+    handle_mouse_event(&mut app2, drag1, area, &sink).unwrap();
+    let fallback = app2.effective_rect(&app2.snapshot.windows[0], area);
+    assert_eq!(fallback.width, 80); // 120 * 2 / 3
+    assert_eq!(fallback.height, 23); // 35 * 2 / 3
+}
+
+#[test]
+fn resize_drag_highlights_border_and_renders_dimensions_overlay() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 10,
+            y: 4,
+            width: 42,
+            height: 14,
+        },
+        1,
+        false,
+    );
+    win.rows = 12;
+    win.cols = 40;
+    win.cells = blank_cells(12, 40);
+
+    let sink = MockSink::default();
+    let mut app = ClientApp::new(sample_snapshot(vec![win]));
+
+    // Start resizing from bottom-right corner (x=51, y=17).
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 51,
+        row: 17,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, down, area, &sink).unwrap();
+    let drag = MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 61,
+        row: 21,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_event(&mut app, drag, area, &sink).unwrap();
+
+    // New outer size is 52x18 -> inner size is 50×16.
+    let rect = app.effective_rect(&app.snapshot.windows[0], area);
+    assert_eq!(rect.width, 52);
+    assert_eq!(rect.height, 18);
+
+    let mut buf = Buffer::empty(area);
+    render_desktop(&mut buf, area, &app);
+
+    // Border is highlighted in ACCENT while resizing.
+    assert_eq!(buf[(rect.x, rect.y)].fg, ACCENT);
+    assert_eq!(buf[(rect.x + rect.width - 1, rect.y)].fg, ACCENT);
+
+    // Centered dimensions badge reads " 50×16 ".
+    let center_y = rect.y + 1 + (rect.height - 2) / 2;
+    let center_row: String = (rect.x + 1..rect.x + rect.width - 1)
+        .map(|x| buf[(x, center_y)].symbol().to_string())
+        .collect();
+    assert!(
+        center_row.contains(" 50×16 "),
+        "expected centered dimensions badge in {center_row:?}"
+    );
+}
+
+#[test]
+fn tiling_half_grid_and_cascade_geometry() {
+    // Halves on 120x36 (usable rows = 35).
+    let left = tile_half_rect(TileSide::Left, 120, 36);
+    let right = tile_half_rect(TileSide::Right, 120, 36);
+    assert_eq!(
+        left,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 35
+        }
+    );
+    assert_eq!(
+        right,
+        RectDto {
+            x: 60,
+            y: 0,
+            width: 60,
+            height: 35
+        }
+    );
+
+    // Grid for 0, 1, 2, 3, 4 windows.
+    assert!(tile_grid_rects(0, 120, 36).is_empty());
+    let g1 = tile_grid_rects(1, 120, 36);
+    assert_eq!(
+        g1,
+        vec![RectDto {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 35
+        }]
+    );
+    let g2 = tile_grid_rects(2, 120, 36);
+    assert_eq!(g2.len(), 2);
+    assert_eq!(g2[0].x, 0);
+    assert_eq!(g2[1].x, g2[0].width);
+    assert_eq!(g2[0].width + g2[1].width, 120);
+
+    let g3 = tile_grid_rects(3, 120, 36);
+    assert_eq!(g3.len(), 3);
+    // First row has 2 tiles, second row has 1 full-width tile.
+    assert_eq!(g3[0].width + g3[1].width, 120);
+    assert_eq!(g3[2].width, 120);
+    assert_eq!(g3[0].height + g3[2].height, 35);
+
+    let g4 = tile_grid_rects(4, 120, 36);
+    assert_eq!(g4.len(), 4);
+    assert_eq!(g4[0].x + g4[0].width, g4[1].x);
+    assert_eq!(g4[0].y + g4[0].height, g4[2].y);
+
+    // Cascade produces stepped positions within desktop bounds.
+    let casc = cascade_rects(3, 120, 36);
+    assert_eq!(casc.len(), 3);
+    assert!(casc[0].x < casc[1].x && casc[1].x < casc[2].x);
+    assert!(casc[0].y < casc[1].y && casc[1].y < casc[2].y);
+    for rect in casc {
+        assert!(rect.x + rect.width <= 120);
+        assert!(rect.y + rect.height <= 35);
+    }
+}
+
+#[test]
+fn tiling_and_cascade_menu_actions_dispatch_move_resize() {
+    let area = Rect::new(0, 0, 120, 36);
+    let w1 = sample_window(
+        1,
+        RectDto {
+            x: 2,
+            y: 2,
+            width: 40,
+            height: 12,
+        },
+        1,
+        false,
+    );
+    let w2 = sample_window(
+        2,
+        RectDto {
+            x: 10,
+            y: 4,
+            width: 40,
+            height: 12,
+        },
+        2,
+        false,
+    );
+    let w3_min = sample_window(
+        3,
+        RectDto {
+            x: 20,
+            y: 6,
+            width: 40,
+            height: 12,
+        },
+        3,
+        true,
+    );
+
+    let sink = MockSink::default();
+    let mut app = ClientApp::new(sample_snapshot(vec![w1, w2, w3_min]));
+
+    // Tile single unfocused window left -> focuses it and sends MoveResizeWindow.
+    dispatch_menu_action(
+        &mut app,
+        MenuAction::TileWindow(1, TileSide::Left),
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![
+            ClientMessage::FocusWindow { id: 1 },
+            ClientMessage::MoveResizeWindow {
+                id: 1,
+                rect: tile_half_rect(TileSide::Left, 120, 36),
+            },
+        ]
+    );
+
+    // Grid tiling only affects visible (non-minimized) windows on the active space.
+    dispatch_menu_action(&mut app, MenuAction::TileGrid, area, &sink).unwrap();
+    let expected_grid = tile_grid_rects(2, 120, 36);
+    assert_eq!(
+        sink.take(),
+        vec![
+            ClientMessage::MoveResizeWindow {
+                id: 1,
+                rect: expected_grid[0],
+            },
+            ClientMessage::MoveResizeWindow {
+                id: 2,
+                rect: expected_grid[1],
+            },
+        ]
+    );
+
+    // Cascade windows sends MoveResizeWindow for each visible window.
+    dispatch_menu_action(&mut app, MenuAction::CascadeWindows, area, &sink).unwrap();
+    let expected_cascade = cascade_rects(2, 120, 36);
+    assert_eq!(
+        sink.take(),
+        vec![
+            ClientMessage::MoveResizeWindow {
+                id: 1,
+                rect: expected_cascade[0],
+            },
+            ClientMessage::MoveResizeWindow {
+                id: 2,
+                rect: expected_cascade[1],
+            },
+        ]
+    );
+}
+
+#[test]
+fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spaces() {
+    let area = Rect::new(0, 0, 120, 36);
+    let mut snap = two_space_snapshot();
+    // Add a second visible window on space 1 so TileGrid/CascadeWindows are offered.
+    let mut extra = sample_window(
+        99,
+        RectDto {
+            x: 10,
+            y: 4,
+            width: 30,
+            height: 10,
+        },
+        3,
+        false,
+    );
+    extra.space = 1;
+    snap.windows.push(extra);
+    snap.spaces[0].window_count = 2;
+    // Add 6 more spaces so total spaces = 8 (7 other spaces, exceeding the old cap of 5).
+    for id in 3..=8u64 {
+        snap.spaces.push(SpaceSnapshot {
+            id,
+            name: format!("sp{id}"),
+            focused_window: None,
+            window_count: 0,
+            busy_count: 0,
+            alert_count: 0,
+        });
+    }
+
+    let mut app = ClientApp::new(snap);
+
+    // Title menu includes Move to space entries, Tile left/right, and separators (headerless).
+    app.open_title_menu(1, area, (10, 2));
+    let title_menu = app.menu.as_ref().unwrap();
+    assert_eq!(title_menu.kind, MenuKind::WindowTitle(1));
+    assert!(
+        title_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Left)))
+    );
+    assert!(
+        title_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Right)))
+    );
+    for space_id in 2..=8u64 {
+        assert!(
+            title_menu
+                .items
+                .iter()
+                .any(|i| i.action == Some(MenuAction::MoveWindowToSpace(1, space_id))),
+            "title menu missing MoveWindowToSpace for space {space_id}"
+        );
+    }
+
+    // Pill menu also includes Tile left/right and all Move to space entries, with no separators.
+    app.open_pill_menu(1, area, 12);
+    let pill_menu = app.menu.as_ref().unwrap();
+    assert!(!pill_menu.rows().contains(&MenuRow::Separator));
+    assert!(
+        pill_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Left)))
+    );
+    assert!(
+        pill_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Right)))
+    );
+    for space_id in 2..=8u64 {
+        assert!(
+            pill_menu
+                .items
+                .iter()
+                .any(|i| i.action == Some(MenuAction::MoveWindowToSpace(1, space_id)))
+        );
+    }
+
+    // Main/session menu lists ALL 7 other spaces (no .take(5) cap) plus grid & cascade actions.
+    app.open_main_menu(area);
+    let main_menu = app.menu.as_ref().unwrap();
+    assert!(!main_menu.rows().contains(&MenuRow::Separator));
+    assert!(
+        main_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileGrid))
+    );
+    assert!(
+        main_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::CascadeWindows))
+    );
+    for space_id in 2..=8u64 {
+        assert!(
+            main_menu
+                .items
+                .iter()
+                .any(|i| i.action == Some(MenuAction::MoveWindowToSpace(1, space_id))),
+            "session menu must not cap spaces at 5; missing space {space_id}"
+        );
+    }
+}
+
+#[test]
+fn narrow_dock_shows_overflow_pill_and_opens_window_picker() {
+    let windows: Vec<WindowSnapshot> = (1..=5)
+        .map(|id| {
+            let mut w = sample_window(
+                id,
+                RectDto {
+                    x: 2,
+                    y: 1,
+                    width: 30,
+                    height: 10,
+                },
+                id,
+                id == 4,
+            );
+            w.title = format!("shell-{id}");
+            w.busy = id == 3;
+            w
+        })
+        .collect();
+    let mut snap = sample_snapshot(windows);
+    snap.spaces[0].focused_window = Some(2);
+
+    // Menu (8) + divider (3) + space " 1 " (3) + gap (1) + plus (3) + divider (3) = 21.
+    // Each window pill " shell-N " is 9 cols + 1 gap; width 46 fits 2 pills + " +3 " (4 cols).
+    let narrow = Rect::new(0, 0, 46, 20);
+    let mut app = ClientApp::new(snap);
+    app.dock_items = layout_dock_items(&app.snapshot, narrow);
+
+    let shown_windows: Vec<WindowId> = app
+        .dock_items
+        .iter()
+        .filter_map(|i| match i.action {
+            DockItemAction::Window(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    let overflow = app
+        .dock_items
+        .iter()
+        .find_map(|i| match i.action {
+            DockItemAction::WindowOverflow(n) => Some((i.x, i.width, n)),
+            _ => None,
+        })
+        .expect("overflow pill must appear when active-space windows do not all fit");
+
+    assert!(
+        !shown_windows.is_empty() && shown_windows.len() < 5,
+        "expected partial window fit, got {shown_windows:?}"
+    );
+    assert_eq!(shown_windows.len() + overflow.2, 5);
+    assert_eq!(overflow.1, overflow_pill_label(overflow.2).len() as u16);
+    assert!(overflow.0 + overflow.1 < narrow.width);
+
+    // Hit-testing and hover target recognize the overflow pill.
+    let bar_y = narrow.height - 1;
+    assert_eq!(
+        app.hit_test(overflow.0 + 1, bar_y, narrow),
+        HitRegion::DockWindowOverflow
+    );
+    assert_eq!(
+        chrome_hover_target(&app, narrow, Some((overflow.0 + 1, bar_y))),
+        Some(ChromeHoverTarget::DockWindowOverflow)
+    );
+
+    // Left-clicking the overflow pill opens the window picker listing all 5 active-space windows.
+    let sink = MockSink::default();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: overflow.0 + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        narrow,
+        &sink,
+    )
+    .unwrap();
+
+    let menu = app.menu.as_ref().expect("overflow picker menu opened");
+    assert_eq!(menu.kind, MenuKind::WindowOverflow);
+    let actions: Vec<MenuAction> = menu.items.iter().filter_map(|i| i.action.clone()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            MenuAction::FocusWindow(1),
+            MenuAction::FocusWindow(2),
+            MenuAction::FocusWindow(3),
+            MenuAction::ShowWindow(4), // minimized window restores
+            MenuAction::FocusWindow(5),
+        ]
+    );
+    // Focused, busy, and hidden indicators appear in the labels (unique titles omit #id).
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("● ") && i.label.contains("shell-2"))
+    );
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("◆ ") && i.label.contains("shell-3"))
+    );
+    assert!(
+        menu.items
+            .iter()
+            .any(|i| i.label.contains("○ ") && i.label.contains("shell-4"))
+    );
+
+    // Clicking the minimized window entry dispatches SetMinimized { minimized: false }.
+    let idx_4 = menu
+        .items
+        .iter()
+        .position(|i| i.action == Some(MenuAction::ShowWindow(4)))
+        .unwrap();
+    let row_y = menu.visible_row_y(idx_4).unwrap();
+    let click_x = menu.x + 2;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_x,
+            row: row_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        narrow,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.menu.is_none());
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::SetMinimized {
+            id: 4,
+            minimized: false,
+        }]
+    );
+}
+
+#[test]
+fn dock_dividers_align_between_sections_without_overlapping_hit_boxes() {
+    let area = Rect::new(0, 0, 100, 24);
+    let mut app = ClientApp::new(two_space_snapshot());
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+
+    // Items are strictly non-overlapping and sorted left-to-right.
+    for pair in app.dock_items.windows(2) {
+        assert!(
+            pair[0].x + pair[0].width < pair[1].x,
+            "dock items overlapped or touched without gap: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let dividers = dock_divider_columns(&app.dock_items);
+    assert_eq!(
+        dividers.len(),
+        2,
+        "expected menu|spaces and spaces|windows dividers"
+    );
+
+    let mut buf = Buffer::empty(area);
+    render_dock(&mut buf, area, &app);
+    let bar_y = area.height - 1;
+
+    // Each divider renders `│` and is not inside any item's hit box.
+    for &col in &dividers {
+        assert_eq!(buf[(col, bar_y)].symbol(), "│");
+        assert!(buf[(col, bar_y)].modifier.contains(Modifier::DIM));
+        assert_eq!(app.hit_test(col, bar_y, area), HitRegion::DesktopBackground);
+    }
+
+    // Every rendered label matches its exact hit-box range.
+    for item in &app.dock_items {
+        let rendered: String = (item.x..item.x + item.width)
+            .map(|x| buf[(x, bar_y)].symbol().to_string())
+            .collect();
+        let expected = match item.action {
+            DockItemAction::Menu => DOCK_MENU_LABEL.to_string(),
+            DockItemAction::Space(id) => space_chip_label(app.space_by_id(id).unwrap()),
+            DockItemAction::NewSpace => " + ".to_string(),
+            DockItemAction::Window(id) => dock_label(app.window(id).unwrap(), false),
+            DockItemAction::WindowOverflow(n) => overflow_pill_label(n),
+        };
+        assert_eq!(rendered, expected, "mismatch for {:?}", item.action);
+    }
+
+    // Default session keeps the right side of the dock clean.
+    let bar_text: String = (0..area.width)
+        .map(|x| buf[(x, bar_y)].symbol().to_string())
+        .collect();
+    assert!(
+        !bar_text.contains("[default]"),
+        "default session must not clutter the dock, got: {bar_text:?}"
+    );
+
+    // Named sessions display their compact [name] badge on the right when space permits.
+    app.snapshot.session_name = "work".to_string();
+    let mut named_buf = Buffer::empty(area);
+    render_dock(&mut named_buf, area, &app);
+    let named_bar: String = (0..area.width)
+        .map(|x| named_buf[(x, bar_y)].symbol().to_string())
+        .collect();
+    assert!(
+        named_bar.contains("[work]"),
+        "expected [work] badge for named session, got: {named_bar:?}"
+    );
+}
+
+#[test]
+fn middle_click_closes_dock_windows_and_spaces_safely() {
+    let area = Rect::new(0, 0, 120, 36);
+    let bar_y = area.height - 1;
+    let sink = MockSink::default();
+
+    let mut idle_win = sample_window(
+        1,
+        RectDto {
+            x: 2,
+            y: 1,
+            width: 30,
+            height: 10,
+        },
+        1,
+        false,
+    );
+    idle_win.busy = false;
+    let mut busy_win = sample_window(
+        2,
+        RectDto {
+            x: 10,
+            y: 3,
+            width: 30,
+            height: 10,
+        },
+        2,
+        false,
+    );
+    busy_win.busy = true;
+
+    let mut snap = SessionSnapshot {
+        session_name: "default".to_string(),
+        desktop_cols: 120,
+        desktop_rows: 36,
+        active_space: 1,
+        spaces: vec![
+            SpaceSnapshot {
+                id: 1,
+                name: "1".to_string(),
+                focused_window: Some(2),
+                window_count: 2,
+                busy_count: 1,
+                alert_count: 0,
+            },
+            SpaceSnapshot {
+                id: 2,
+                name: "empty".to_string(),
+                focused_window: None,
+                window_count: 0,
+                busy_count: 0,
+                alert_count: 0,
+            },
+        ],
+        available_shells: Vec::new(),
+        windows: vec![idle_win, busy_win],
+    };
+
+    let mut app = ClientApp::new(snap.clone());
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+
+    // Middle-click idle window pill -> closes immediately.
+    let w1_x = app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Window(1))
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: w1_x + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.dialog.is_none());
+    assert_eq!(sink.take(), vec![ClientMessage::CloseWindow { id: 1 }]);
+
+    // Middle-click busy window pill -> opens confirmation dialog.
+    let w2_x = app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Window(2))
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: w2_x + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(sink.take().is_empty());
+    assert_eq!(
+        app.dialog.as_ref().map(|d| d.target),
+        Some(ConfirmTarget::Window(2))
+    );
+    app.dialog = None;
+
+    // Middle-click empty space chip -> closes immediately.
+    let s2_x = app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Space(2))
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: s2_x + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.dialog.is_none());
+    assert_eq!(sink.take(), vec![ClientMessage::CloseSpace { id: 2 }]);
+
+    // Middle-click populated space chip -> opens confirmation dialog.
+    let s1_x = app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Space(1))
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: s1_x + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(sink.take().is_empty());
+    assert_eq!(
+        app.dialog.as_ref().map(|d| d.target),
+        Some(ConfirmTarget::Space(1))
+    );
+    app.dialog = None;
+
+    // Middle-click the last remaining space chip -> ignored.
+    snap.spaces.retain(|s| s.id == 1);
+    let mut single_space_app = ClientApp::new(snap);
+    single_space_app.dock_items = layout_dock_items(&single_space_app.snapshot, area);
+    let only_space_x = single_space_app
+        .dock_items
+        .iter()
+        .find(|i| i.action == DockItemAction::Space(1))
+        .unwrap()
+        .x;
+    handle_mouse_event(
+        &mut single_space_app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Middle),
+            column: only_space_x + 1,
+            row: bar_y,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(single_space_app.dialog.is_none());
+    assert!(sink.take().is_empty());
+}
+
+#[test]
+fn rename_prompt_pristine_highlight_and_editing_shortcuts() {
+    let sink = MockSink::default();
+    let size = Size::new(120, 36);
+    let area = Rect::new(0, 0, 120, 36);
+    let mut app = ClientApp::new(two_space_snapshot());
+
+    // Opening rename prompt starts pristine and renders the initial buffer reversed.
+    app.open_rename_prompt(2);
+    let prompt = app.rename.as_ref().unwrap();
+    assert_eq!(prompt.buffer, "build");
+    assert!(prompt.pristine);
+
+    let mut buf = Buffer::empty(area);
+    render_rename_prompt(&mut buf, area, prompt);
+    let width = 44u16;
+    let x = (area.width - width) / 2;
+    let y = (area.height - 1 - 5) / 2;
+    assert_eq!(buf[(x + 4, y + 2)].symbol(), "b");
+    assert!(
+        buf[(x + 4, y + 2)].modifier.contains(Modifier::REVERSED),
+        "pristine rename buffer must render reversed"
+    );
+
+    // Backspace exits pristine and removes the last character instead of clearing the whole name.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    let prompt = app.rename.as_ref().unwrap();
+    assert_eq!(prompt.buffer, "buil");
+    assert!(!prompt.pristine);
+
+    // Once not pristine, typing appends rather than clearing.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(app.rename.as_ref().unwrap().buffer, "built");
+
+    // Ctrl+W deletes the last word; typing a second word then pressing Ctrl+W keeps the first.
+    for ch in " app".chars() {
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &sink,
+            size,
+        )
+        .unwrap();
+    }
+    assert_eq!(app.rename.as_ref().unwrap().buffer, "built app");
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(app.rename.as_ref().unwrap().buffer, "built ");
+
+    // Ctrl+U clears the entire buffer.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(app.rename.as_ref().unwrap().buffer, "");
+
+    // Arrow key exits pristine without erasing, so subsequent typing appends to existing name.
+    app.open_rename_prompt(2);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert!(!app.rename.as_ref().unwrap().pristine);
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(app.rename.as_ref().unwrap().buffer, "build2");
+}
+
+#[test]
+fn hovering_resize_edge_tracks_target_and_highlights_border() {
+    let area = Rect::new(0, 0, 80, 24);
+    let win = sample_window(
+        1,
+        RectDto {
+            x: 10,
+            y: 4,
+            width: 30,
+            height: 10,
+        },
+        1,
+        false,
+    );
+    let mut app = ClientApp::new(sample_snapshot(vec![win]));
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+
+    // Bottom-right corner of the window is at (39, 13).
+    let corner = (39, 13);
+    let expected_edges = ResizeEdges {
+        left: false,
+        right: true,
+        top: false,
+        bottom: true,
+    };
+    assert_eq!(
+        chrome_hover_target(&app, area, Some(corner)),
+        Some(ChromeHoverTarget::WindowResizeEdge(1, expected_edges))
+    );
+
+    // Moving onto the resize corner triggers a redraw because hover target changed.
+    let sink = MockSink::default();
+    let redraw = handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: corner.0,
+            row: corner.1,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(redraw);
+
+    let mut buf = Buffer::empty(area);
+    render_desktop(&mut buf, area, &app);
+    assert_eq!(buf[corner].fg, ACCENT);
+    assert_eq!(buf[(39, 8)].fg, ACCENT, "right edge highlighted");
+    assert_eq!(buf[(20, 13)].fg, ACCENT, "bottom edge highlighted");
+    assert_eq!(
+        buf[(10, 8)].fg,
+        Color::Reset,
+        "left edge stays unhighlighted"
+    );
+}
+
+#[test]
+fn menus_omit_inapplicable_actions_and_click_inside_rename_keeps_it_open() {
+    let area = Rect::new(0, 0, 120, 36);
+    let sink = MockSink::default();
+
+    // Empty single-space session: no Windows section, no Close space, Quit skips confirmation.
+    let mut app = ClientApp::new(sample_snapshot(Vec::new()));
+    app.open_main_menu(area);
+    let menu = app.menu.as_ref().unwrap();
+    assert!(!menu.items.iter().any(|i| matches!(
+        i.action,
+        Some(MenuAction::TileGrid | MenuAction::HideAllWindows | MenuAction::FocusDesktop)
+    )));
+
+    dispatch_menu_action(&mut app, MenuAction::QuitAll, area, &sink).unwrap();
+    assert!(app.dialog.is_none());
+    assert!(app.quit_daemon);
+    assert!(app.should_detach);
+
+    // Single-space context menu omits Close space instead of rendering a disabled item.
+    app.open_space_menu(1, area, 10);
+    assert!(
+        !app.menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| matches!(i.action, Some(MenuAction::CloseSpace(_))))
+    );
+
+    // Clicking inside the rename box keeps it open; clicking outside dismisses it.
+    app.open_rename_prompt(1);
+    let (rx, ry, _, _) = crate::client::model::RenamePrompt::layout(area).unwrap();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rx + 2,
+            row: ry + 2,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.rename.is_some());
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(app.rename.is_none());
+}
+
+#[test]
+fn desktop_shortcuts_work_with_shift_and_distant_clicks_do_not_double_click() {
+    let area = Rect::new(0, 0, 120, 36);
+    let size = Size::new(area.width, area.height);
+    let sink = MockSink::default();
+    let mut snap = two_space_snapshot();
+    snap.spaces[0].focused_window = None;
+    let mut app = ClientApp::new(snap);
+
+    // Shift+'2' (e.g. AZERTY) switches to space 2 on desktop route.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::SHIFT),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(sink.take(), vec![ClientMessage::SwitchSpace { id: 2 }]);
+
+    // Two clicks far apart on empty desktop do NOT trigger double-click CreateWindow.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 60,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 90,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(sink.take().is_empty());
+
+    // Two clicks at the same spot spawn a window.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 90,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(
+        sink.take()
+            .iter()
+            .any(|m| matches!(m, ClientMessage::CreateWindow { .. }))
     );
 }

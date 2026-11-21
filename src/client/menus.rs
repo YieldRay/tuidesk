@@ -1,26 +1,21 @@
 //! Menu, confirmation dialog, and rename prompt builders attached to `ClientApp`.
 
 use crate::client::app::ClientApp;
+use crate::client::dock::has_duplicate_titles;
 use crate::client::model::{
-    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt,
+    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt, TileSide,
 };
 use crate::client::text::truncate_display_width;
 use crate::protocol::{DOCK_HEIGHT, SpaceId, SpaceSnapshot, WindowId};
 use ratatui::layout::Rect;
 
 impl ClientApp {
-    pub(crate) fn session_menu_items(&self) -> Vec<MenuItem> {
+    pub(crate) fn session_menu_items(&self, include_move_focused: bool) -> Vec<MenuItem> {
         let shells = &self.snapshot.available_shells;
-        let default_shell = std::env::var("SHELL").ok();
         let mut items = vec![MenuItem::header("New Window")];
         for (idx, shell) in shells.iter().enumerate() {
-            let is_default = idx == 0
-                && default_shell
-                    .as_deref()
-                    .map(|s| s.trim() == shell.path || s.trim().is_empty())
-                    .unwrap_or(true);
-            let label = if is_default {
-                format!("  {}  (default)", shell.name)
+            let label = if idx == 0 {
+                format!("  {} (default)", shell.name)
             } else {
                 format!("  {}", shell.name)
             };
@@ -35,26 +30,24 @@ impl ClientApp {
                 MenuAction::NewWindowDefault,
             ));
         }
+
         items.push(MenuItem::header("Spaces"));
         items.push(MenuItem::action("  New space", MenuAction::NewSpace));
-        if self.snapshot.spaces.len() > 1 {
+        let space_count = self.snapshot.spaces.len();
+        if space_count == 2 {
+            items.push(MenuItem::action("  Switch space", MenuAction::NextSpace));
+        } else if space_count > 2 {
             items.push(MenuItem::action("  Next space", MenuAction::NextSpace));
             items.push(MenuItem::action(
                 "  Previous space",
                 MenuAction::PreviousSpace,
             ));
         }
-        if let Some(focused) = self.snapshot.focused_window()
+        if include_move_focused
+            && let Some(focused) = self.snapshot.focused_window()
             && let Some(win) = self.window(focused)
         {
-            let others: Vec<&SpaceSnapshot> = self
-                .snapshot
-                .spaces
-                .iter()
-                .filter(|space| space.id != win.space)
-                .take(5)
-                .collect();
-            for space in others {
+            for space in self.snapshot.spaces.iter().filter(|s| s.id != win.space) {
                 items.push(MenuItem::action(
                     format!(
                         "  Move window to {}",
@@ -64,19 +57,46 @@ impl ClientApp {
                 ));
             }
         }
-        items.push(MenuItem::header("Windows"));
-        items.push(MenuItem::action(
-            "  Show all windows",
-            MenuAction::ShowAllWindows,
-        ));
-        items.push(MenuItem::action(
-            "  Hide all windows",
-            MenuAction::HideAllWindows,
-        ));
-        items.push(MenuItem::action(
-            "  Focus desktop",
-            MenuAction::FocusDesktop,
-        ));
+
+        let space_windows = self.space_windows();
+        let visible_count = space_windows.iter().filter(|w| !w.minimized).count();
+        let hidden_count = space_windows.len() - visible_count;
+        let has_focused = self.snapshot.focused_window().is_some();
+
+        let mut window_items = Vec::new();
+        if visible_count >= 2 {
+            window_items.push(MenuItem::action(
+                "  Tile windows (grid)",
+                MenuAction::TileGrid,
+            ));
+            window_items.push(MenuItem::action(
+                "  Cascade windows",
+                MenuAction::CascadeWindows,
+            ));
+        }
+        if hidden_count > 0 {
+            window_items.push(MenuItem::action(
+                "  Show all windows",
+                MenuAction::ShowAllWindows,
+            ));
+        }
+        if visible_count > 0 {
+            window_items.push(MenuItem::action(
+                "  Hide all windows",
+                MenuAction::HideAllWindows,
+            ));
+        }
+        if has_focused {
+            window_items.push(MenuItem::action(
+                "  Focus desktop",
+                MenuAction::FocusDesktop,
+            ));
+        }
+        if !window_items.is_empty() {
+            items.push(MenuItem::header("Windows"));
+            items.extend(window_items);
+        }
+
         items.push(MenuItem::header("Session"));
         items.push(MenuItem::action(
             "  Detach (keep running)",
@@ -116,14 +136,14 @@ impl ClientApp {
     }
 
     pub(crate) fn open_main_menu(&mut self, area: Rect) {
-        let items = self.session_menu_items();
+        let items = self.session_menu_items(true);
         let height = MenuState::content_height(&items);
         let anchor = (1, area.height.saturating_sub(DOCK_HEIGHT + height));
         self.open_menu(MenuKind::Main, items, anchor, 26, area);
     }
 
     pub(crate) fn open_desktop_menu(&mut self, area: Rect, at: (u16, u16)) {
-        let items = self.session_menu_items();
+        let items = self.session_menu_items(false);
         self.open_menu(MenuKind::Desktop, items, at, 26, area);
     }
 
@@ -146,23 +166,18 @@ impl ClientApp {
                 MenuAction::MoveFocusedWindowToSpace(id),
             ));
         }
-        let closable = self.snapshot.spaces.len() > 1;
-        let close_item = MenuItem::action(
-            if !closable {
-                "  Close space (last one)".to_string()
-            } else if space.window_count > 0 {
-                format!("  Close space ({} windows)…", space.window_count)
+        if self.snapshot.spaces.len() > 1 {
+            let label = if space.window_count > 0 {
+                format!(
+                    "  Close space ({} window{})…",
+                    space.window_count,
+                    if space.window_count == 1 { "" } else { "s" }
+                )
             } else {
                 "  Close space".to_string()
-            },
-            MenuAction::CloseSpace(id),
-        )
-        .danger();
-        items.push(if closable {
-            close_item
-        } else {
-            close_item.disabled()
-        });
+            };
+            items.push(MenuItem::action(label, MenuAction::CloseSpace(id)).danger());
+        }
 
         let height = MenuState::content_height(&items);
         let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
@@ -176,26 +191,95 @@ impl ClientApp {
         self.rename = Some(RenamePrompt {
             space: id,
             buffer: space.name.clone(),
+            pristine: true,
         });
         self.menu = None;
     }
 
-    pub(crate) fn open_pill_menu(&mut self, id: WindowId, area: Rect, anchor_x: u16) {
-        let Some(win) = self.window(id) else {
+    pub(crate) fn open_window_overflow_menu(&mut self, area: Rect, anchor_x: u16) {
+        let mut windows = self.space_windows();
+        windows.sort_by_key(|w| w.id);
+        if windows.is_empty() {
             return;
-        };
-        let mut items = vec![MenuItem::header(truncate_display_width(&win.title, 24))];
-        items.push(MenuItem::action("Focus", MenuAction::FocusWindow(id)));
+        }
+        let duplicates = has_duplicate_titles(&self.snapshot);
+        let focused = self.snapshot.focused_window();
+        let mut items = vec![MenuItem::header(format!("Windows ({})", windows.len()))];
+        for win in windows {
+            let is_focused = focused == Some(win.id) && !win.minimized;
+            let marker = if is_focused {
+                "● "
+            } else if win.minimized {
+                "○ "
+            } else if win.busy {
+                "◆ "
+            } else if win.has_alert {
+                "• "
+            } else {
+                "  "
+            };
+            let title = truncate_display_width(&win.title, 22);
+            let label = if duplicates {
+                format!("  {marker}#{} {title}", win.id)
+            } else {
+                format!("  {marker}{title}")
+            };
+            let action = if win.minimized {
+                MenuAction::ShowWindow(win.id)
+            } else {
+                MenuAction::FocusWindow(win.id)
+            };
+            items.push(MenuItem::action(label, action));
+        }
+
+        let height = MenuState::content_height(&items);
+        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
+        self.open_menu(MenuKind::WindowOverflow, items, anchor, 24, area);
+    }
+
+    fn window_context_items(&self, id: WindowId, include_header: bool) -> Option<Vec<MenuItem>> {
+        let win = self.window(id)?;
+        let indent = if include_header { "  " } else { "" };
+        let mut items = Vec::new();
+        if include_header {
+            items.push(MenuItem::header(truncate_display_width(&win.title, 24)));
+            if !win.minimized && self.snapshot.focused_window() != Some(id) {
+                items.push(MenuItem::action(
+                    format!("{indent}Focus"),
+                    MenuAction::FocusWindow(id),
+                ));
+            }
+        }
         if win.minimized {
-            items.push(MenuItem::action("Show", MenuAction::ShowWindow(id)));
+            items.push(MenuItem::action(
+                format!("{indent}Show"),
+                MenuAction::ShowWindow(id),
+            ));
         } else {
-            items.push(MenuItem::action("Hide", MenuAction::HideWindow(id)));
+            items.push(MenuItem::action(
+                format!("{indent}Hide"),
+                MenuAction::HideWindow(id),
+            ));
         }
         if win.maximized {
-            items.push(MenuItem::action("Restore", MenuAction::RestoreWindow(id)));
+            items.push(MenuItem::action(
+                format!("{indent}Restore"),
+                MenuAction::RestoreWindow(id),
+            ));
         } else {
-            items.push(MenuItem::action("Maximize", MenuAction::MaximizeWindow(id)));
+            items.push(MenuItem::action(
+                format!("{indent}Maximize"),
+                MenuAction::MaximizeWindow(id),
+            ));
         }
+        items.push(MenuItem::action(
+            format!("{indent}Tile left"),
+            MenuAction::TileWindow(id, TileSide::Left),
+        ));
+        items.push(MenuItem::action(
+            format!("{indent}Tile right"),
+            MenuAction::TileWindow(id, TileSide::Right),
+        ));
         let other_spaces: Vec<&SpaceSnapshot> = self
             .snapshot
             .spaces
@@ -203,16 +287,42 @@ impl ClientApp {
             .filter(|space| space.id != win.space)
             .collect();
         if !other_spaces.is_empty() {
-            items.push(MenuItem::header("Move to space"));
-            for space in other_spaces {
-                items.push(MenuItem::action(
-                    format!("  {}", truncate_display_width(&space.name, 10)),
-                    MenuAction::MoveWindowToSpace(id, space.id),
-                ));
+            if include_header {
+                items.push(MenuItem::header("Move to space"));
+                for space in other_spaces {
+                    items.push(MenuItem::action(
+                        format!("  {}", truncate_display_width(&space.name, 10)),
+                        MenuAction::MoveWindowToSpace(id, space.id),
+                    ));
+                }
+            } else {
+                for (idx, space) in other_spaces.into_iter().enumerate() {
+                    let item = MenuItem::action(
+                        format!("Move to {}", truncate_display_width(&space.name, 10)),
+                        MenuAction::MoveWindowToSpace(id, space.id),
+                    );
+                    items.push(if idx == 0 {
+                        item.separator_before()
+                    } else {
+                        item
+                    });
+                }
             }
         }
-        items.push(MenuItem::action("Close", MenuAction::CloseWindow(id)).danger());
+        let close =
+            MenuItem::action(format!("{indent}Close"), MenuAction::CloseWindow(id)).danger();
+        items.push(if include_header {
+            close
+        } else {
+            close.separator_before()
+        });
+        Some(items)
+    }
 
+    pub(crate) fn open_pill_menu(&mut self, id: WindowId, area: Rect, anchor_x: u16) {
+        let Some(items) = self.window_context_items(id, true) else {
+            return;
+        };
         let height = MenuState::content_height(&items);
         let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
         self.open_menu(MenuKind::WindowPill(id), items, anchor, 24, area);
@@ -221,20 +331,9 @@ impl ClientApp {
     /// Opens the window menu at the click point, one row lower so it hangs just
     /// below the title border instead of covering it.
     pub(crate) fn open_title_menu(&mut self, id: WindowId, area: Rect, at: (u16, u16)) {
-        let Some(win) = self.window(id) else {
+        let Some(items) = self.window_context_items(id, false) else {
             return;
         };
-        let items = vec![
-            MenuItem::action("Hide", MenuAction::HideWindow(id)),
-            if win.maximized {
-                MenuItem::action("Restore", MenuAction::RestoreWindow(id))
-            } else {
-                MenuItem::action("Maximize", MenuAction::MaximizeWindow(id))
-            },
-            MenuItem::action("Close", MenuAction::CloseWindow(id))
-                .danger()
-                .separator_before(),
-        ];
         self.open_menu(
             MenuKind::WindowTitle(id),
             items,
@@ -248,16 +347,15 @@ impl ClientApp {
         let Some(win) = self.window(id) else {
             return;
         };
-        let width = 46.min(area.width.saturating_sub(4)).max(28);
+        let width = 46.min(area.width.saturating_sub(4)).max(28.min(area.width));
         let heading = format!(
             "Close \"{}\"?",
-            truncate_display_width(&win.title, width as usize - 10)
+            truncate_display_width(&win.title, width.saturating_sub(10) as usize)
         );
         self.dialog = Some(ConfirmDialog::centered(
             ConfirmTarget::Window(id),
             heading,
-            "A process is still running in it.".to_string(),
-            "Closing the window terminates it.".to_string(),
+            "Closing will terminate its running process.".to_string(),
             "Close Anyway",
             46,
             area,
@@ -269,21 +367,21 @@ impl ClientApp {
         let Some(space) = self.space_by_id(id) else {
             return;
         };
-        let width = 46.min(area.width.saturating_sub(4)).max(28);
+        let width = 46.min(area.width.saturating_sub(4)).max(28.min(area.width));
         let windows = space.window_count;
         let heading = format!(
             "Close space \"{}\"?",
-            truncate_display_width(&space.name, width as usize - 16)
+            truncate_display_width(&space.name, width.saturating_sub(16) as usize)
         );
-        let line_one = format!(
-            "It holds {windows} window{}.",
-            if windows == 1 { "" } else { "s" }
-        );
+        let message = if windows == 1 {
+            "This will close 1 window and its process.".to_string()
+        } else {
+            format!("This will close {windows} windows and their processes.")
+        };
         self.dialog = Some(ConfirmDialog::centered(
             ConfirmTarget::Space(id),
             heading,
-            line_one,
-            "Closing the space terminates all of them.".to_string(),
+            message,
             "Close Anyway",
             46,
             area,
@@ -294,16 +392,21 @@ impl ClientApp {
     pub(crate) fn open_quit_dialog(&mut self, area: Rect) {
         let windows = self.snapshot.windows.len();
         let spaces = self.snapshot.spaces.len();
-        let line_one = format!(
-            "{spaces} space{} and {windows} window{} will close.",
-            if spaces == 1 { "" } else { "s" },
-            if windows == 1 { "" } else { "s" }
-        );
+        let message = if spaces > 1 {
+            format!(
+                "Terminates {windows} window{} across {spaces} spaces.",
+                if windows == 1 { "" } else { "s" },
+            )
+        } else {
+            format!(
+                "Terminates {windows} window{}.",
+                if windows == 1 { "" } else { "s" },
+            )
+        };
         self.dialog = Some(ConfirmDialog::centered(
             ConfirmTarget::QuitAll,
             "Quit tuidesk?".to_string(),
-            line_one,
-            "Every process in the session is terminated.".to_string(),
+            message,
             "Quit Anyway",
             52,
             area,

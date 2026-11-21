@@ -1,9 +1,10 @@
 //! `ClientApp`: client-side state, snapshot reconciliation, hit-testing, and optimistic drag geometry.
 
-use crate::client::geometry::compute_resized_rect;
+use crate::client::geometry::{compute_resized_rect, compute_unmaximized_drag_rect};
 use crate::client::model::{
     ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds, HintCard, HitRegion,
     KeyRoute, MenuKind, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_columns,
+    scrollback_badge_layout,
 };
 use crate::client::render::layout_hint_card;
 use crate::client::{CHROME_TOP, PENDING_GRACE};
@@ -22,6 +23,8 @@ pub(crate) enum DragState {
         start_mouse_x: u16,
         start_mouse_y: u16,
         orig_rect: RectDto,
+        was_maximized: bool,
+        restore_rect: Option<RectDto>,
         moved: bool,
     },
     Resize {
@@ -47,6 +50,10 @@ impl DragState {
         }
     }
 
+    pub(crate) fn is_resizing(&self) -> bool {
+        matches!(self, Self::Resize { .. })
+    }
+
     pub(crate) fn start_point(&self) -> (u16, u16) {
         match self {
             Self::Move {
@@ -62,11 +69,41 @@ impl DragState {
         }
     }
 
-    pub(crate) fn mark_moved_if(&mut self, mouse_x: u16, mouse_y: u16) -> bool {
+    pub(crate) fn mark_moved_if(
+        &mut self,
+        mouse_x: u16,
+        mouse_y: u16,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    ) -> bool {
         let (sx, sy) = self.start_point();
         let moved = self.moved() || mouse_x != sx || mouse_y != sy;
         match self {
-            Self::Move { moved: m, .. } | Self::Resize { moved: m, .. } => *m = moved,
+            Self::Move {
+                start_mouse_x,
+                start_mouse_y,
+                orig_rect,
+                was_maximized,
+                restore_rect,
+                moved: m,
+                ..
+            } => {
+                if moved && *was_maximized {
+                    // Restore to pre-maximize size anchored under the pointer on first motion.
+                    *orig_rect = compute_unmaximized_drag_rect(
+                        *restore_rect,
+                        mouse_x,
+                        mouse_y,
+                        desktop_cols,
+                        desktop_rows,
+                    );
+                    *start_mouse_x = mouse_x;
+                    *start_mouse_y = mouse_y;
+                    *was_maximized = false;
+                }
+                *m = moved;
+            }
+            Self::Resize { moved: m, .. } => *m = moved,
         }
         moved
     }
@@ -95,7 +132,7 @@ pub struct ClientApp {
     pub(crate) rename: Option<RenamePrompt>,
     pub(crate) desktop_selected: Option<WindowId>,
     pub(crate) hover_point: Option<(u16, u16)>,
-    pub(crate) last_click: Option<(ClickTarget, Instant)>,
+    pub(crate) last_click: Option<(ClickTarget, (u16, u16), Instant)>,
     pub(crate) dock_items: Vec<DockItemBounds>,
     pub(crate) status_notice: Option<(String, Instant)>,
     pub(crate) should_detach: bool,
@@ -254,6 +291,7 @@ impl ClientApp {
     fn menu_target_gone(&self, menu: &MenuState) -> bool {
         match menu.kind {
             MenuKind::Main | MenuKind::Desktop => false,
+            MenuKind::WindowOverflow => self.space_windows().is_empty(),
             MenuKind::SpaceChip(id) => self.space_by_id(id).is_none(),
             MenuKind::WindowPill(id) | MenuKind::WindowTitle(id) => self.window(id).is_none(),
         }
@@ -272,11 +310,29 @@ impl ClientApp {
         );
     }
 
-    pub(crate) fn effective_rect(&self, win: &WindowSnapshot) -> RectDto {
+    pub(crate) fn is_window_dragging(&self, id: WindowId) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.id() == id)
+    }
+
+    pub(crate) fn is_window_resizing(&self, id: WindowId) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|d| d.id() == id && d.is_resizing())
+    }
+
+    pub(crate) fn effective_rect(&self, win: &WindowSnapshot, area: Rect) -> RectDto {
         if let Some(drag) = &self.drag
             && drag.id() == win.id
             && let Some((mx, my)) = self.hover_point
         {
+            let cols = area.width.max(self.snapshot.desktop_cols);
+            let rows = area.height.max(self.snapshot.desktop_rows);
+            // Prefer the live terminal area when non-empty so post-resize drags clamp immediately.
+            let (desktop_cols, desktop_rows) = if area.width > 0 && area.height > 0 {
+                (area.width, area.height)
+            } else {
+                (cols, rows)
+            };
             match *drag {
                 DragState::Move {
                     start_mouse_x,
@@ -292,7 +348,7 @@ impl ClientApp {
                         width: orig_rect.width,
                         height: orig_rect.height,
                     }
-                    .clamp_to_desktop(self.snapshot.desktop_cols, self.snapshot.desktop_rows);
+                    .clamp_to_desktop(desktop_cols, desktop_rows);
                 }
                 DragState::Resize {
                     start_mouse_x,
@@ -306,8 +362,8 @@ impl ClientApp {
                         mx as i32 - start_mouse_x as i32,
                         my as i32 - start_mouse_y as i32,
                         edges,
-                        self.snapshot.desktop_cols,
-                        self.snapshot.desktop_rows,
+                        desktop_cols,
+                        desktop_rows,
                     );
                 }
             }
@@ -320,7 +376,7 @@ impl ClientApp {
         if windows.iter().any(|w| !w.minimized) {
             return None;
         }
-        layout_hint_card(windows.is_empty(), self.snapshot.spaces.len() > 1, area)
+        layout_hint_card(windows.is_empty(), self.desktop_selected.is_some(), area)
     }
 
     pub(crate) fn hit_test(&self, col: u16, row: u16, area: Rect) -> HitRegion {
@@ -343,6 +399,7 @@ impl ClientApp {
                         DockItemAction::Space(id) => HitRegion::DockSpaceChip(id),
                         DockItemAction::NewSpace => HitRegion::DockNewSpace,
                         DockItemAction::Window(id) => HitRegion::DockWindowItem(id),
+                        DockItemAction::WindowOverflow(_) => HitRegion::DockWindowOverflow,
                     };
                 }
             }
@@ -359,7 +416,7 @@ impl ClientApp {
         visible.sort_by_key(|a| std::cmp::Reverse(a.z_order));
 
         for win in visible {
-            let r = self.effective_rect(win);
+            let r = self.effective_rect(win, area);
             if col < r.x
                 || row < r.y
                 || col >= r.x.saturating_add(r.width)
@@ -385,6 +442,20 @@ impl ClientApp {
                         bottom: false,
                     },
                 };
+            }
+            if on_bottom
+                && let Some((_, start_x, end_x, badge_row)) = scrollback_badge_layout(
+                    r,
+                    win.modes.scrollback,
+                    win.modes.scrollback_len,
+                    area.width,
+                    area.height,
+                )
+                && row == badge_row
+                && col >= start_x
+                && col < end_x
+            {
+                return HitRegion::WindowScrollReset(win.id);
             }
             if on_left || on_right || on_bottom {
                 return HitRegion::WindowResizeEdge {

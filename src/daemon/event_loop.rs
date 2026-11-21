@@ -5,20 +5,21 @@ use crate::daemon::state::{ClientConnection, SessionState};
 use crate::daemon::window::PtyOutputEvent;
 use crate::platform::verify_peer_credentials;
 use crate::protocol::{
-    ClientMessage, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    RectDto, ServerMessage, WindowId, read_frame, write_frame,
+    ClientMessage, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, RectDto, ServerMessage, WindowId,
+    read_frame, write_frame,
 };
 use interprocess::local_socket::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Maximum PTY output bytes processed per event-loop turn before checking timers and broadcasting.
 const MAX_PTY_BYTES_PER_TICK: usize = 256 * 1024;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(24);
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) enum ClientEvent {
     Command {
@@ -50,9 +51,9 @@ pub(crate) struct SessionDaemon {
 }
 
 impl SessionDaemon {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(session_name: String) -> Self {
         Self {
-            state: SessionState::new(120, 36),
+            state: SessionState::new(session_name, 120, 36),
             running: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -80,7 +81,14 @@ impl SessionDaemon {
         let mut last_broadcast = Instant::now();
 
         while self.running.load(Ordering::Relaxed) {
-            match wake_rx.recv_timeout(IDLE_POLL_INTERVAL) {
+            let poll_interval = if self.state.dirty && self.state.has_attached_clients() {
+                BROADCAST_INTERVAL.saturating_sub(last_broadcast.elapsed())
+            } else if self.state.has_attached_clients() || self.state.has_pending_auto_close() {
+                ACTIVE_POLL_INTERVAL
+            } else {
+                DETACHED_POLL_INTERVAL
+            };
+            match wake_rx.recv_timeout(poll_interval) {
                 Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -120,13 +128,13 @@ impl SessionDaemon {
                 }
                 if pty_bytes_this_tick >= MAX_PTY_BYTES_PER_TICK {
                     // Yield to timers/broadcasts, but immediately schedule another turn so
-                    // remaining queued PTY bytes do not wait for the 20ms timeout.
+                    // remaining queued PTY bytes do not wait for the next poll timeout.
                     let _ = wake_tx.send(());
                     break;
                 }
             }
             for id in pending_closed {
-                self.state.remove_exited_window(id);
+                self.state.handle_pty_closed(id);
             }
 
             self.state.poll_children();
@@ -154,8 +162,12 @@ impl SessionDaemon {
     }
 
     fn handle_pty_output(&mut self, id: WindowId, bytes: &[u8]) {
+        let is_active_focused = self.state.active_focused_window_id() == Some(id);
         if let Some(win) = self.state.window_mut(id) {
-            win.process_output(bytes);
+            let bell_rung = win.process_output(bytes);
+            if bell_rung && !is_active_focused {
+                win.has_alert = true;
+            }
             self.state.dirty = true;
         }
     }
@@ -204,7 +216,7 @@ impl SessionDaemon {
                 if let Some(conn) = state.clients.get_mut(&client_id) {
                     conn.attached = true;
                 }
-                if state.windows.iter().all(|w| w.space != state.active_space) {
+                if state.windows.is_empty() {
                     let _ = state.create_window(None, None, None, pty_tx, wake_tx);
                 } else {
                     let active = state.active_space;
@@ -262,6 +274,7 @@ impl SessionDaemon {
                 let Some(space) = state.window_mut(id).map(|win| {
                     win.minimized = minimized;
                     if !minimized {
+                        win.has_alert = false;
                         win.z_order = next_z;
                     }
                     win.space
@@ -283,20 +296,21 @@ impl SessionDaemon {
             } => {
                 state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
                 state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
-                let usable_rows = state.usable_desktop_rows();
                 let max_rect = state.maximized_rect();
                 let dcols = state.desktop_cols;
                 let drows = state.desktop_rows;
+                let (default_w, default_h) = RectDto::default_restore_size(dcols, drows);
                 let next_z = state.allocate_z_order();
                 let Some(space) = state.window_mut(id).map(|win| {
                     win.minimized = false;
+                    win.has_alert = false;
                     if win.maximized {
                         win.maximized = false;
                         let target = win.restore_rect.take().unwrap_or(RectDto {
                             x: 4,
                             y: 2,
-                            width: (dcols * 2 / 3).max(MIN_WINDOW_WIDTH),
-                            height: (usable_rows * 2 / 3).max(MIN_WINDOW_HEIGHT),
+                            width: default_w,
+                            height: default_h,
                         });
                         win.resize_pty(target, dcols, drows);
                     } else {
@@ -310,6 +324,9 @@ impl SessionDaemon {
                     return;
                 };
                 state.focus_in_space(space, Some(id));
+                if state.active_space != space {
+                    state.switch_space(space);
+                }
                 state.dirty = true;
             }
             ClientMessage::HideAllWindows => {
@@ -433,11 +450,9 @@ fn handle_client_stream(
     let _ = wake_tx.send(());
 
     let write_stream = Arc::clone(&stream);
-    let write_lock = Arc::new(Mutex::new(()));
     thread::spawn(move || {
+        let mut w: &interprocess::local_socket::Stream = &write_stream;
         while let Ok(msg) = out_rx.recv() {
-            let _guard = write_lock.lock();
-            let mut w: &interprocess::local_socket::Stream = &write_stream;
             if write_frame(&mut w, &msg).is_err() {
                 break;
             }
