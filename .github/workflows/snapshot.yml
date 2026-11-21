@@ -1,0 +1,143 @@
+name: snapshot
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CICD_INTERMEDIATES_DIR: "_cicd-intermediates"
+
+jobs:
+  quality:
+    name: Format, lint, and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-targets
+
+  crate_metadata:
+    name: Extract crate metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract crate information
+        id: crate_metadata
+        run: |
+          cargo metadata --no-deps --format-version 1 | jq -r '"name=" + .packages[0].name' >> $GITHUB_OUTPUT
+    outputs:
+      name: ${{ steps.crate_metadata.outputs.name }}
+
+  build:
+    name: ${{ matrix.job.target }} (${{ matrix.job.os }})
+    runs-on: ${{ matrix.job.os }}
+    needs: [quality, crate_metadata]
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      # matrix shape adapted from sharkdp/bat's workflow (cross-compile legs).
+      matrix:
+        job:
+          - { target: aarch64-unknown-linux-musl  , os: ubuntu-latest , use-cross: true }
+          - { target: aarch64-unknown-linux-gnu   , os: ubuntu-latest , use-cross: true }
+          - { target: arm-unknown-linux-gnueabihf , os: ubuntu-latest , use-cross: true }
+          - { target: arm-unknown-linux-musleabihf, os: ubuntu-latest , use-cross: true }
+          - { target: i686-pc-windows-msvc        , os: windows-2025  }
+          - { target: i686-unknown-linux-gnu      , os: ubuntu-latest , use-cross: true }
+          - { target: i686-unknown-linux-musl     , os: ubuntu-latest , use-cross: true }
+          # macos-15-intel = x86_64 mac runners; swap the label if GitHub renames it
+          - { target: x86_64-apple-darwin         , os: macos-15-intel }
+          - { target: aarch64-apple-darwin        , os: macos-latest  }
+          - { target: x86_64-pc-windows-msvc      , os: windows-2025  }
+          - { target: aarch64-pc-windows-msvc     , os: windows-11-arm }
+          - { target: x86_64-unknown-linux-gnu    , os: ubuntu-latest , use-cross: true }
+          - { target: x86_64-unknown-linux-musl   , os: ubuntu-latest , use-cross: true }
+    env:
+      BUILD_CMD: cargo
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install prerequisites (GNU cross linkers)
+        shell: bash
+        run: |
+          case ${{ matrix.job.target }} in
+            arm-unknown-linux-*) sudo apt-get -y update ; sudo apt-get -y install gcc-arm-linux-gnueabihf ;;
+            aarch64-unknown-linux-gnu) sudo apt-get -y update ; sudo apt-get -y install gcc-aarch64-linux-gnu ;;
+          esac
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.job.target }}
+
+      - name: Install cross
+        if: matrix.job.use-cross
+        run: cargo install cross --git https://github.com/cross-rs/cross --rev 588b3c99db52b5a9c5906fab96cfadcf1bde7863
+
+      - name: Overwrite build command env variable
+        if: matrix.job.use-cross
+        shell: bash
+        run: echo "BUILD_CMD=cross" >> $GITHUB_ENV
+
+      - name: Build
+        shell: bash
+        run: $BUILD_CMD build --locked --release --target=${{ matrix.job.target }}
+
+      - name: Set binary name & path
+        id: bin
+        shell: bash
+        run: |
+          EXE_suffix=""
+          case ${{ matrix.job.target }} in *-pc-windows-*) EXE_suffix=".exe" ;; esac;
+          BIN_NAME="${{ needs.crate_metadata.outputs.name }}${EXE_suffix}"
+          echo "BIN_PATH=target/${{ matrix.job.target }}/release/${BIN_NAME}" >> $GITHUB_OUTPUT
+
+      - name: Create package
+        id: package
+        shell: bash
+        run: |
+          PKG_suffix=".tar.gz" ; case ${{ matrix.job.target }} in *-pc-windows-*) PKG_suffix=".zip" ;; esac;
+          PKG_BASENAME=${{ needs.crate_metadata.outputs.name }}-v0.0.0-${{ matrix.job.target }}
+          PKG_NAME=${PKG_BASENAME}${PKG_suffix}
+          echo "PKG_PATH=${{ env.CICD_INTERMEDIATES_DIR }}/package/${PKG_NAME}" >> $GITHUB_OUTPUT
+
+          PKG_STAGING="${{ env.CICD_INTERMEDIATES_DIR }}/package"
+          ARCHIVE_DIR="${PKG_STAGING}/${PKG_BASENAME}/"
+          mkdir -p "${ARCHIVE_DIR}"
+
+          cp "${{ steps.bin.outputs.BIN_PATH }}" "$ARCHIVE_DIR"
+          cp "README.md" "$ARCHIVE_DIR"
+
+          pushd "${PKG_STAGING}/" >/dev/null
+          case ${{ matrix.job.target }} in
+            *-pc-windows-*) 7z -y a "${PKG_NAME}" "${PKG_BASENAME}"/* | tail -2 ;;
+            *) tar czf "${PKG_NAME}" "${PKG_BASENAME}"/* ;;
+          esac;
+          popd >/dev/null
+
+      - name: Publish to the rolling v0.0.0 snapshot release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v0.0.0
+          name: snapshot v0.0.0
+          body: "CI snapshot of ${{ github.sha }} on ${{ github.ref_name }}"
+          make_latest: true
+          files: ${{ steps.package.outputs.PKG_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

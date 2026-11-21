@@ -1,0 +1,28 @@
+# Rust / Cargo build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# CI intermediates
+_cicd-intermediates/
+
+# tuidesk runtime state (session sockets, locks)
+tuidesk-*
+*.sock
+*.daemon.lock
+*.session.lock
+# NOTE: Cargo.lock must be committed (CI uses --locked) — do NOT ignore it.
+!Cargo.lock
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Local environment / secrets
+.env
+.env.*
+!.env.example
