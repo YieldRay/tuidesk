@@ -46,9 +46,9 @@ The first launch opens a desktop with a single terminal window and a dock along 
 ### First Minute
 
 - **New window:** press `n` on the desktop, double-click empty desktop space, or pick a shell from `≡ Menu`.
-- **Move & maximize:** drag a title bar to move; double-click to maximize or restore; dragging a maximized title bar unmaximizes it under the cursor.
-- **Resize:** drag any border or corner — edges highlight on hover, the PTY resizes live, and a centered `cols×rows` badge shows the inner size.
-- **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right`, or open `≡ Menu` for `Tile windows (grid)` and `Cascade windows`.
+- **Move, snap & maximize:** drag a title bar to move; drag to the left/right edge (half) or any corner (quarter) with a live dashed preview; double-click to maximize; dragging a maximized or snapped window away restores its pre-snap size under the cursor.
+- **Resize:** drag any border or corner — edges highlight on hover, flush borders between adjacent tiled windows resize together, the PTY resizes live, and a centered `cols×rows` badge shows the inner size.
+- **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right` / `Tile top` / `Tile bottom`, or open `≡ Menu` for `Tile master + stack`, `Tile grid`, and `Cascade`.
 - **Scrollback:** scroll inside any window to view history; click the bottom-right `↑ N/M` badge (or type) to jump back to live output.
 - **Menu & detach:** click `≡ Menu` (or right-click empty desktop space), or press `m` / `Ctrl+B` / `Alt+Space` on the desktop; press `q` on the desktop to detach.
 
@@ -60,10 +60,10 @@ Every window hosts a real PTY inside a single-row rounded frame using standard U
 
 - **Native terminal feel:** new windows inherit your current working directory, focused windows mirror application cursor shapes (`DECSCUSR` block / underline / bar), apps using `OSC 52` copy directly to your host clipboard, and dragging or double-clicking text inside a window selects and copies pane text without capturing window borders.
 - **Platform-native window controls:**
-  - **macOS / Linux:** red/yellow/green circles on the left (close, minimize, maximize) that swap to `⊗`, `⊖`, `⊕` on hover; title sits on the right.
-  - **Windows:** minimize `-`, maximize `□` (`❐` when maximized), and close `✕` on the right, inverting on hover; title sits on the left.
-- **Live drag & resize feedback:** active drag/resize highlights the window frame, hover highlights draggable borders/corners, and resizing shows a live `cols×rows` inner-grid overlay.
-- **Quick layouts:** snap individual windows to the left or right half, auto-tile all visible windows in a balanced grid, or cascade them.
+  - **macOS / Linux:** red/yellow/green dots in a clean gap on the left (`● ● ●`) that dim neutrally when unfocused and reveal `⊗ ⊖ ⊕` across the group on hover; title sits on the right.
+  - **Windows:** minimize `−`, maximize `□` (`❐` when maximized), and close `✕` in a clean gap on the right, inverting on hover (red on close); title sits on the left.
+- **Live drag & resize feedback:** active drag/resize highlights the window frame, hover highlights draggable borders/corners, dragging to a desktop edge or corner shows a dashed snap preview, shared borders between flush tiled windows resize together, and resizing shows a live `cols×rows` inner-grid overlay.
+- **Smart layouts:** snap windows to halves or quarters (preserved across terminal resizes and restored on drag-away), arrange visible windows into **Master + Stack** (focused window primary on the left, others stacked on the right) or an **aspect-aware grid**, or cascade them.
 
 ### Mouse-First Desktop
 
@@ -93,7 +93,7 @@ A session holds any number of virtual desktops, each with its own windows, stack
 
 - Closing an idle shell closes immediately; closing a window with an active foreground job (`vim`, pagers, builds) prompts to confirm (`Cancel` / `Close Anyway`).
 - Clean exits (`exit`, `Ctrl+D`, exit code `0`) close their window automatically.
-- Non-zero exits keep the window open with an `[exit N]` title suffix so error output stays readable until you close it.
+- Non-zero exits stay open with an `[exit N]` title suffix so error output remains readable; press `Enter`, `Esc`, or `q` (or click close) to dismiss.
 - Closing a non-empty space or choosing `Quit and close all` (when windows are open) asks for confirmation with the affected counts.
 
 ### Persistent & Theme-Independent

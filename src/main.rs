@@ -163,9 +163,43 @@ fn main() -> Result<()> {
                     println!("Cancelled.");
                     return Ok(());
                 }
+                // Reconnect if the probe failed and the daemon closed the previous stream.
+                if let Ok(fresh) = endpoint.try_connect() {
+                    stream = fresh;
+                }
             }
 
-            write_frame(&mut stream, &ClientMessage::ShutdownDaemon)?;
+            // Reconnect if the probe closed the stream; if the daemon still ignores or rejects
+            // the shutdown frame (e.g. different wire format), fall back to terminating its PID.
+            let ipc_sent = write_frame(&mut stream, &ClientMessage::ShutdownDaemon).is_ok();
+            let mut stopped = false;
+            if ipc_sent {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+                while std::time::Instant::now() < deadline {
+                    if endpoint.try_connect().is_err() {
+                        stopped = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+            if !stopped {
+                if let Some(pid) = endpoint.read_daemon_pid()
+                    && platform::terminate_process(pid).is_ok()
+                {
+                    println!(
+                        "Shut down session '{}' (PID {}).",
+                        endpoint.session_name, pid
+                    );
+                    return Ok(());
+                }
+                if !ipc_sent {
+                    anyhow::bail!(
+                        "failed to stop session '{}'; terminate its daemon process manually",
+                        endpoint.session_name
+                    );
+                }
+            }
             println!("Shut down session '{}'.", endpoint.session_name);
             Ok(())
         }

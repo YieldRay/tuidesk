@@ -1,7 +1,7 @@
 //! Daemon event loop and IPC client command dispatch.
 
 use crate::daemon::shell::discover_system_shells;
-use crate::daemon::state::{ClientConnection, SessionState};
+use crate::daemon::state::{ClientConnection, ClientOutbox, SessionState};
 use crate::daemon::window::PtyOutputEvent;
 use crate::platform::verify_peer_credentials;
 use crate::protocol::{
@@ -17,22 +17,22 @@ use std::time::{Duration, Instant};
 
 /// Maximum PTY output bytes processed per event-loop turn before checking timers and broadcasting.
 const MAX_PTY_BYTES_PER_TICK: usize = 256 * 1024;
-const BROADCAST_INTERVAL: Duration = Duration::from_millis(24);
+const BROADCAST_INTERVAL: Duration = Duration::from_millis(16);
+/// Brief quiet-window coalescer for multi-chunk PTY frame writes (e.g. macOS 1 KiB PTY pipes
+/// delivering a 30-50 KiB full-screen TUI frame across ~30 reads over ~1ms). Waiting for a short
+/// lull ensures complete frames are broadcast atomically instead of tearing across two snapshots.
+const PTY_COALESCE_QUIET: Duration = Duration::from_millis(2);
+/// Upper bound on burst coalescing so continuous stdout floods still broadcast at 60 Hz.
+const PTY_COALESCE_MAX: Duration = Duration::from_millis(6);
+/// Upper bound on holding a broadcast while a child has DECSET 2026 synchronized output active.
+const SYNC_UPDATE_MAX_HOLD: Duration = Duration::from_millis(32);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) enum ClientEvent {
-    Command {
-        client_id: u64,
-        msg: ClientMessage,
-    },
-    Connected {
-        client_id: u64,
-        tx: Sender<ServerMessage>,
-    },
-    Disconnected {
-        client_id: u64,
-    },
+    Command { client_id: u64, msg: ClientMessage },
+    Connected { client_id: u64, tx: ClientOutbox },
+    Disconnected { client_id: u64 },
 }
 
 /// Channels wiring the daemon's control plane (IPC), PTY output, and loop wakeups together.
@@ -79,10 +79,19 @@ impl SessionDaemon {
         );
 
         let mut last_broadcast = Instant::now();
+        let mut pty_burst_started: Option<Instant> = None;
+        let mut pty_last_output: Option<Instant> = None;
 
         while self.running.load(Ordering::Relaxed) {
+            let now = Instant::now();
             let poll_interval = if self.state.dirty && self.state.has_attached_clients() {
-                BROADCAST_INTERVAL.saturating_sub(last_broadcast.elapsed())
+                next_broadcast_delay(
+                    now,
+                    last_broadcast,
+                    pty_burst_started,
+                    pty_last_output,
+                    self.state.any_visible_sync_update_active(),
+                )
             } else if self.state.has_attached_clients() || self.state.has_pending_auto_close() {
                 ACTIVE_POLL_INTERVAL
             } else {
@@ -133,6 +142,11 @@ impl SessionDaemon {
                     break;
                 }
             }
+            if pty_bytes_this_tick > 0 {
+                let ts = Instant::now();
+                pty_burst_started.get_or_insert(ts);
+                pty_last_output = Some(ts);
+            }
             for id in pending_closed {
                 self.state.handle_pty_closed(id);
             }
@@ -143,11 +157,27 @@ impl SessionDaemon {
                 break;
             }
 
-            if self.state.dirty
-                && (ui_control_changed || last_broadcast.elapsed() >= BROADCAST_INTERVAL)
-            {
-                self.state.broadcast_snapshot();
-                last_broadcast = Instant::now();
+            if self.state.dirty {
+                let now = Instant::now();
+                let sync_hold = self.state.any_visible_sync_update_active();
+                let ready = ui_control_changed
+                    || next_broadcast_delay(
+                        now,
+                        last_broadcast,
+                        pty_burst_started,
+                        pty_last_output,
+                        sync_hold,
+                    )
+                    .is_zero();
+                if ready {
+                    self.state.broadcast_snapshot();
+                    last_broadcast = now;
+                    pty_burst_started = None;
+                    pty_last_output = None;
+                }
+            } else {
+                pty_burst_started = None;
+                pty_last_output = None;
             }
         }
 
@@ -157,6 +187,7 @@ impl SessionDaemon {
     fn shutdown_clients_and_windows(&mut self) {
         for (_, conn) in self.state.clients.drain() {
             let _ = conn.tx.send(ServerMessage::ShuttingDown);
+            conn.tx.close();
         }
         self.state.terminate_all_windows();
     }
@@ -165,9 +196,13 @@ impl SessionDaemon {
         let is_active_focused = self.state.active_focused_window_id() == Some(id);
         let mut clipboard_events = Vec::new();
         if let Some(win) = self.state.window_mut(id) {
-            let (bell_rung, clipboard) = win.process_output(bytes);
+            let (bell_rung, title_changed, clipboard) = win.process_output(bytes);
             if bell_rung && !is_active_focused {
                 win.has_alert = true;
+                self.state.metadata_dirty = true;
+            }
+            if title_changed {
+                self.state.metadata_dirty = true;
             }
             clipboard_events = clipboard;
             self.state.dirty = true;
@@ -195,7 +230,9 @@ impl SessionDaemon {
                 );
             }
             ClientEvent::Disconnected { client_id } => {
-                self.state.clients.remove(&client_id);
+                if let Some(conn) = self.state.clients.remove(&client_id) {
+                    conn.tx.close();
+                }
             }
             ClientEvent::Command { client_id, msg } => {
                 self.handle_client_command(client_id, msg, pty_tx, wake_tx);
@@ -231,7 +268,7 @@ impl SessionDaemon {
                     state.fit_windows_to_desktop(Some(active));
                 }
                 state.needs_full_broadcast = true;
-                state.dirty = true;
+                state.mark_metadata_dirty();
                 state.broadcast_snapshot();
             }
             ClientMessage::DesktopResize {
@@ -241,7 +278,7 @@ impl SessionDaemon {
                 state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
                 state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
                 state.fit_windows_to_desktop(None);
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::CreateWindow {
                 rect,
@@ -269,17 +306,51 @@ impl SessionDaemon {
             ClientMessage::FocusDesktop => {
                 let active = state.active_space;
                 state.focus_in_space(active, None);
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::MoveResizeWindow { id, rect } => {
                 let dcols = state.desktop_cols;
                 let drows = state.desktop_rows;
                 if let Some(win) = state.window_mut(id) {
                     win.maximized = false;
+                    win.snap = None;
                     win.restore_rect = None;
                     win.resize_pty(rect, dcols, drows);
-                    state.dirty = true;
+                    state.mark_metadata_dirty();
                 }
+            }
+            ClientMessage::SnapWindow {
+                id,
+                slot,
+                desktop_cols,
+                desktop_rows,
+            } => {
+                state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
+                state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+                let dcols = state.desktop_cols;
+                let drows = state.desktop_rows;
+                let target = slot.rect(dcols, drows);
+                let next_z = state.allocate_z_order();
+                let Some(space) = state.window_mut(id).map(|win| {
+                    // Keep the original floating rect if moving directly between snap/maximize states.
+                    if !win.maximized && win.snap.is_none() {
+                        win.restore_rect = Some(win.rect);
+                    }
+                    win.minimized = false;
+                    win.maximized = false;
+                    win.snap = Some(slot);
+                    win.has_alert = false;
+                    win.z_order = next_z;
+                    win.resize_pty(target, dcols, drows);
+                    win.space
+                }) else {
+                    return;
+                };
+                state.focus_in_space(space, Some(id));
+                if state.active_space != space {
+                    state.switch_space(space);
+                }
+                state.mark_metadata_dirty();
             }
             ClientMessage::SetMinimized { id, minimized } => {
                 let next_z = if minimized {
@@ -303,7 +374,7 @@ impl SessionDaemon {
                 } else {
                     state.repair_focus(space);
                 }
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::ToggleMaximize {
                 id,
@@ -322,6 +393,7 @@ impl SessionDaemon {
                     win.has_alert = false;
                     if win.maximized {
                         win.maximized = false;
+                        win.snap = None;
                         let target = win.restore_rect.take().unwrap_or(RectDto {
                             x: 4,
                             y: 2,
@@ -330,7 +402,10 @@ impl SessionDaemon {
                         });
                         win.resize_pty(target, dcols, drows);
                     } else {
-                        win.restore_rect = Some(win.rect);
+                        if win.snap.is_none() {
+                            win.restore_rect = Some(win.rect);
+                        }
+                        win.snap = None;
                         win.maximized = true;
                         win.resize_pty(max_rect, dcols, drows);
                     }
@@ -343,7 +418,7 @@ impl SessionDaemon {
                 if state.active_space != space {
                     state.switch_space(space);
                 }
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::HideAllWindows => {
                 let active = state.active_space;
@@ -353,7 +428,7 @@ impl SessionDaemon {
                     }
                 }
                 state.focus_in_space(active, None);
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::ShowAllWindows => {
                 let active = state.active_space;
@@ -363,7 +438,7 @@ impl SessionDaemon {
                     }
                 }
                 state.repair_focus(active);
-                state.dirty = true;
+                state.mark_metadata_dirty();
             }
             ClientMessage::SwitchSpace { id } => state.switch_space(id),
             ClientMessage::CreateSpace { name } => state.create_space(name),
@@ -384,7 +459,7 @@ impl SessionDaemon {
                     }
                 }
                 if dirtied {
-                    state.dirty = true;
+                    state.mark_metadata_dirty();
                 }
             }
             ClientMessage::ScrollWindow { id, delta } => {
@@ -392,7 +467,7 @@ impl SessionDaemon {
                     let cur = win.parser.screen().scrollback() as i32;
                     let next = (cur + delta).max(0) as usize;
                     win.parser.screen_mut().set_scrollback(next);
-                    state.dirty = true;
+                    state.mark_metadata_dirty();
                 }
             }
             ClientMessage::ResetScroll { id } => {
@@ -400,7 +475,7 @@ impl SessionDaemon {
                     && win.parser.screen().scrollback() != 0
                 {
                     win.parser.screen_mut().set_scrollback(0);
-                    state.dirty = true;
+                    state.mark_metadata_dirty();
                 }
             }
             ClientMessage::RequestSnapshot => {
@@ -418,6 +493,37 @@ impl SessionDaemon {
             }
         }
     }
+}
+
+/// Computes how long to wait before publishing the next dirty snapshot.
+///
+/// Combines the 60 Hz cadence cap (`BROADCAST_INTERVAL`) with a short burst-quiet window
+/// (`PTY_COALESCE_QUIET`, bounded by `PTY_COALESCE_MAX`) so a single multi-chunk PTY frame
+/// finishes arriving before broadcasting, plus DECSET 2026 synchronized-output holding.
+pub(crate) fn next_broadcast_delay(
+    now: Instant,
+    last_broadcast: Instant,
+    pty_burst_started: Option<Instant>,
+    pty_last_output: Option<Instant>,
+    sync_update_active: bool,
+) -> Duration {
+    let min_interval_wait =
+        BROADCAST_INTERVAL.saturating_sub(now.saturating_duration_since(last_broadcast));
+    let burst_wait = match (pty_burst_started, pty_last_output) {
+        (Some(started), Some(last)) => {
+            if sync_update_active {
+                SYNC_UPDATE_MAX_HOLD.saturating_sub(now.saturating_duration_since(started))
+            } else {
+                let quiet_wait =
+                    PTY_COALESCE_QUIET.saturating_sub(now.saturating_duration_since(last));
+                let max_wait =
+                    PTY_COALESCE_MAX.saturating_sub(now.saturating_duration_since(started));
+                quiet_wait.min(max_wait)
+            }
+        }
+        _ => Duration::ZERO,
+    };
+    min_interval_wait.max(burst_wait)
 }
 
 fn spawn_accept_loop(
@@ -452,12 +558,12 @@ fn handle_client_stream(
     wake_tx: Sender<()>,
 ) {
     let stream = Arc::new(stream);
-    let (out_tx, out_rx): (Sender<ServerMessage>, Receiver<ServerMessage>) = mpsc::channel();
+    let outbox = ClientOutbox::new();
 
     if event_tx
         .send(ClientEvent::Connected {
             client_id,
-            tx: out_tx,
+            tx: outbox.clone(),
         })
         .is_err()
     {
@@ -466,10 +572,12 @@ fn handle_client_stream(
     let _ = wake_tx.send(());
 
     let write_stream = Arc::clone(&stream);
+    let writer_outbox = outbox.clone();
     thread::spawn(move || {
         let mut w: &interprocess::local_socket::Stream = &write_stream;
-        while let Ok(msg) = out_rx.recv() {
+        while let Some(msg) = writer_outbox.recv() {
             if write_frame(&mut w, &msg).is_err() {
+                writer_outbox.close();
                 break;
             }
         }
@@ -489,6 +597,7 @@ fn handle_client_stream(
                     let _ = wake_tx.send(());
                 }
                 Ok(None) | Err(_) => {
+                    outbox.close();
                     let _ = event_tx.send(ClientEvent::Disconnected { client_id });
                     let _ = wake_tx.send(());
                     break;

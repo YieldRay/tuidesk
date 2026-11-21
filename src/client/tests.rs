@@ -3,12 +3,12 @@ use crate::client::dock::{
     dock_divider_columns, dock_label, layout_dock_items, overflow_pill_label, space_chip_label,
 };
 use crate::client::geometry::{
-    cascade_rects, compute_resized_rect, tile_grid_rects, tile_half_rect,
+    cascade_rects, compute_resized_rect, detect_snap_slot, tile_grid_rects, tile_master_stack_rects,
 };
 use crate::client::keyboard::{dispatch_menu_action, handle_key_event, handle_paste};
 use crate::client::model::{
     ButtonStyle, ChromeHoverTarget, ConfirmDialog, ConfirmTarget, DockItemAction, HintAction,
-    HitRegion, KeyRoute, MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges, TileSide,
+    HitRegion, KeyRoute, MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges,
     button_columns, scrollback_badge_layout,
 };
 use crate::client::mouse::{chrome_hover_target, handle_mouse_event};
@@ -20,8 +20,8 @@ use crate::client::runtime::{MessageSink, apply_confirm_target, close_needs_conf
 use crate::client::{ACCENT, DOCK_MENU_LABEL, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
 use crate::protocol::{
     CellColor, CellSnapshot, ClientMessage, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, MouseEncoding,
-    MouseMode, RectDto, SessionSnapshot, ShellInfo, SpaceSnapshot, TerminalModes, WindowId,
-    WindowSnapshot,
+    MouseMode, RectDto, SessionSnapshot, ShellInfo, SnapSlot, SpaceSnapshot, TerminalModes,
+    WindowId, WindowSnapshot,
 };
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -88,6 +88,7 @@ fn sample_window(id: WindowId, rect: RectDto, z_order: u64, minimized: bool) -> 
         title: format!("zsh #{id}"),
         rect,
         restore_rect: None,
+        snap: None,
         minimized,
         maximized: false,
         z_order,
@@ -823,15 +824,19 @@ fn overlapping_window_leaves_no_stale_modifiers() {
 #[test]
 fn control_glyphs_follow_the_platform_convention() {
     let mac = render_title_row(ButtonStyle::Mac);
-    assert!(mac.contains('●'));
+    assert!(
+        mac.starts_with("╭ ● ● ● ─"),
+        "unexpected mac top row: {mac:?}"
+    );
     assert!(!mac.contains('□'));
     assert!(mac.contains(" ~/src "));
 
     let windows = render_title_row(ButtonStyle::Windows);
     assert!(windows.contains('─'));
-    assert!(windows.contains('□'));
-    assert!(windows.contains('✕'));
-    assert!(windows.contains('-'));
+    assert!(
+        windows.ends_with("─ − □ ✕ ╮"),
+        "unexpected windows top row: {windows:?}"
+    );
     assert!(!windows.contains('●'));
     assert!(windows.contains(" ~/src "));
 
@@ -842,9 +847,75 @@ fn control_glyphs_follow_the_platform_convention() {
     // Windows order is minimize, maximize, close, flush with the right side.
     let close = windows.chars().position(|c| c == '✕').unwrap();
     let max = windows.chars().position(|c| c == '□').unwrap();
-    let min = windows.chars().position(|c| c == '-').unwrap();
+    let min = windows.chars().position(|c| c == '−').unwrap();
     assert!(min < max && max < close);
     assert_eq!(close, 47, "close sits two columns inside the border at 49");
+}
+
+#[test]
+fn mac_traffic_lights_dim_when_unfocused_and_reveal_all_three_glyphs_on_cluster_hover() {
+    let area = Rect::new(0, 0, 50, 12);
+    let rect = RectDto {
+        x: 0,
+        y: 0,
+        width: 50,
+        height: 12,
+    };
+    let win = sample_window(1, rect, 1, false);
+    let (min_col, max_col, close_col) = button_columns(rect, ButtonStyle::Mac).unwrap();
+
+    // Unfocused without hover: neutral dim dots in a clean gap.
+    let mut unfocused = Buffer::empty(area);
+    render_window(
+        &mut unfocused,
+        area,
+        &win,
+        rect,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        ButtonStyle::Mac,
+    );
+    assert_eq!(unfocused[(1, 0)].symbol(), " ");
+    assert_eq!(unfocused[(3, 0)].symbol(), " ");
+    assert_eq!(unfocused[(5, 0)].symbol(), " ");
+    assert_eq!(unfocused[(7, 0)].symbol(), " ");
+    for col in [close_col, min_col, max_col] {
+        assert_eq!(unfocused[(col, 0)].symbol(), "●");
+        assert_eq!(unfocused[(col, 0)].fg, Color::Reset);
+        assert!(unfocused[(col, 0)].modifier.contains(Modifier::DIM));
+    }
+
+    // Hovering anywhere inside the cluster (even the space between dots) reveals all three
+    // colored glyphs on an unfocused window, matching macOS.
+    let mut cluster_hover = Buffer::empty(area);
+    render_window(
+        &mut cluster_hover,
+        area,
+        &win,
+        rect,
+        false,
+        false,
+        false,
+        Some((min_col, 0)),
+        None,
+        None,
+        ButtonStyle::Mac,
+    );
+    assert_eq!(cluster_hover[(close_col, 0)].symbol(), "⊗");
+    assert_eq!(cluster_hover[(close_col, 0)].fg, Color::Red);
+    assert_eq!(cluster_hover[(min_col, 0)].symbol(), "⊖");
+    assert_eq!(cluster_hover[(min_col, 0)].fg, Color::Yellow);
+    assert!(
+        cluster_hover[(min_col, 0)]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+    assert_eq!(cluster_hover[(max_col, 0)].symbol(), "⊕");
+    assert_eq!(cluster_hover[(max_col, 0)].fg, Color::Green);
 }
 
 #[test]
@@ -1494,23 +1565,28 @@ fn menu_separators_occupy_their_own_rows_and_align_with_hit_testing() {
     app.open_title_menu(1, area, (10, 2));
     let menu = app.menu.as_ref().unwrap();
     // Title menu has no headers, so the separator before Close gets its own row:
-    // Hide (0), Maximize (1), Tile left (2), Tile right (3), [sep], Close (4) => 6 content rows + 2 border rows = 8.
-    assert_eq!(menu.height(), 8);
+    // Hide (0), Maximize (1), Tile left (2), Tile right (3), Tile top (4), Tile bottom (5),
+    // [sep], Close (6) => 8 content rows + 2 border rows = 10.
+    assert_eq!(menu.height(), 10);
     let hide_y = menu.visible_row_y(0).unwrap();
     let max_y = menu.visible_row_y(1).unwrap();
     let tile_left_y = menu.visible_row_y(2).unwrap();
     let tile_right_y = menu.visible_row_y(3).unwrap();
-    let close_y = menu.visible_row_y(4).unwrap();
+    let tile_top_y = menu.visible_row_y(4).unwrap();
+    let tile_bottom_y = menu.visible_row_y(5).unwrap();
+    let close_y = menu.visible_row_y(6).unwrap();
     assert_eq!(max_y, hide_y + 1);
     assert_eq!(tile_left_y, max_y + 1);
     assert_eq!(tile_right_y, tile_left_y + 1);
+    assert_eq!(tile_top_y, tile_right_y + 1);
+    assert_eq!(tile_bottom_y, tile_top_y + 1);
     assert_eq!(
         close_y,
-        tile_right_y + 2,
+        tile_bottom_y + 2,
         "separator occupies a dedicated row"
     );
 
-    let sep_y = tile_right_y + 1;
+    let sep_y = tile_bottom_y + 1;
     assert_eq!(menu.item_at(menu.x + 2, sep_y), None);
     assert_eq!(menu.action_at(menu.x + 2, sep_y), None);
     assert_eq!(
@@ -1945,7 +2021,8 @@ fn dragging_maximized_window_unmaximizes_and_anchors_under_cursor() {
         vec![ClientMessage::MoveResizeWindow { id: 1, rect: r2 }]
     );
 
-    // Fallback when restore_rect is None uses ~2/3 of desktop dimensions.
+    // Fallback when restore_rect is None uses at least an 80×24 inner pane (82×26 outer)
+    // when the desktop fits it.
     let mut win_no_restore = sample_window(
         2,
         RectDto {
@@ -1963,8 +2040,8 @@ fn dragging_maximized_window_unmaximizes_and_anchors_under_cursor() {
     handle_mouse_event(&mut app2, down, area, &sink).unwrap();
     handle_mouse_event(&mut app2, drag1, area, &sink).unwrap();
     let fallback = app2.effective_rect(&app2.snapshot.windows[0], area);
-    assert_eq!(fallback.width, 80); // 120 * 2 / 3
-    assert_eq!(fallback.height, 23); // 35 * 2 / 3
+    assert_eq!(fallback.width, 82); // 80 inner cols + 2 border cols
+    assert_eq!(fallback.height, 26); // 24 inner rows + 2 border rows
 }
 
 #[test]
@@ -2029,9 +2106,11 @@ fn resize_drag_highlights_border_and_renders_dimensions_overlay() {
 
 #[test]
 fn tiling_half_grid_and_cascade_geometry() {
-    // Halves on 120x36 (usable rows = 35).
-    let left = tile_half_rect(TileSide::Left, 120, 36);
-    let right = tile_half_rect(TileSide::Right, 120, 36);
+    // Halves and quarters on 120x36 (usable rows = 35).
+    let left = SnapSlot::Left.rect(120, 36);
+    let right = SnapSlot::Right.rect(120, 36);
+    let top = SnapSlot::Top.rect(120, 36);
+    let bottom = SnapSlot::Bottom.rect(120, 36);
     assert_eq!(
         left,
         RectDto {
@@ -2050,8 +2129,21 @@ fn tiling_half_grid_and_cascade_geometry() {
             height: 35
         }
     );
+    assert_eq!(top.y, 0);
+    assert_eq!(bottom.y, top.height);
+    assert_eq!(top.height + bottom.height, 35);
 
-    // Grid for 0, 1, 2, 3, 4 windows.
+    // Master + Stack puts the primary pane on the left (~58%) and stacks others on the right.
+    let ms3 = tile_master_stack_rects(3, 120, 36);
+    assert_eq!(ms3.len(), 3);
+    assert_eq!(ms3[0].x, 0);
+    assert_eq!(ms3[0].height, 35);
+    assert!(ms3[0].width > ms3[1].width);
+    assert_eq!(ms3[1].x, ms3[0].width);
+    assert_eq!(ms3[2].x, ms3[0].width);
+    assert_eq!(ms3[1].height + ms3[2].height, 35);
+
+    // Aspect-aware grid for 0, 1, 2, 3, 4 windows.
     assert!(tile_grid_rects(0, 120, 36).is_empty());
     let g1 = tile_grid_rects(1, 120, 36);
     assert_eq!(
@@ -2069,12 +2161,20 @@ fn tiling_half_grid_and_cascade_geometry() {
     assert_eq!(g2[1].x, g2[0].width);
     assert_eq!(g2[0].width + g2[1].width, 120);
 
-    let g3 = tile_grid_rects(3, 120, 36);
-    assert_eq!(g3.len(), 3);
-    // First row has 2 tiles, second row has 1 full-width tile.
-    assert_eq!(g3[0].width + g3[1].width, 120);
-    assert_eq!(g3[2].width, 120);
-    assert_eq!(g3[0].height + g3[2].height, 35);
+    // Very wide screen (180x36) puts 3 windows in 3 columns rather than 2+1 strips.
+    let g3_wide = tile_grid_rects(3, 180, 36);
+    assert_eq!(g3_wide.len(), 3);
+    assert_eq!(g3_wide[0].height, 35);
+    assert_eq!(g3_wide[0].width + g3_wide[1].width + g3_wide[2].width, 180);
+
+    // Narrow tall screen (60x45) stacks 3 windows vertically instead of squeezing 20-col slivers.
+    let g3_tall = tile_grid_rects(3, 60, 45);
+    assert_eq!(g3_tall.len(), 3);
+    assert_eq!(g3_tall[0].width, 60);
+    assert_eq!(
+        g3_tall[0].height + g3_tall[1].height + g3_tall[2].height,
+        44
+    );
 
     let g4 = tile_grid_rects(4, 120, 36);
     assert_eq!(g4.len(), 4);
@@ -2131,38 +2231,56 @@ fn tiling_and_cascade_menu_actions_dispatch_move_resize() {
 
     let sink = MockSink::default();
     let mut app = ClientApp::new(sample_snapshot(vec![w1, w2, w3_min]));
+    // Focused window is #2 (from sample_snapshot default). Wait: sample_snapshot uses windows.last() -> #3 (minimized), so set focused = Some(2).
+    app.snapshot.spaces[0].focused_window = Some(2);
 
-    // Tile single unfocused window left -> focuses it and sends MoveResizeWindow.
+    // Tile single window left -> sends SnapWindow (which handles unminimize, focus, and resize reflow).
     dispatch_menu_action(
         &mut app,
-        MenuAction::TileWindow(1, TileSide::Left),
+        MenuAction::TileWindow(1, SnapSlot::Left),
         area,
         &sink,
     )
     .unwrap();
     assert_eq!(
         sink.take(),
+        vec![ClientMessage::SnapWindow {
+            id: 1,
+            slot: SnapSlot::Left,
+            desktop_cols: 120,
+            desktop_rows: 36,
+        }]
+    );
+
+    // Master + Stack promotes the focused window (#2) into the primary left pane.
+    dispatch_menu_action(&mut app, MenuAction::TileMasterStack, area, &sink).unwrap();
+    let expected_ms = tile_master_stack_rects(2, 120, 36);
+    assert_eq!(
+        sink.take(),
         vec![
-            ClientMessage::FocusWindow { id: 1 },
+            ClientMessage::MoveResizeWindow {
+                id: 2,
+                rect: expected_ms[0],
+            },
             ClientMessage::MoveResizeWindow {
                 id: 1,
-                rect: tile_half_rect(TileSide::Left, 120, 36),
+                rect: expected_ms[1],
             },
         ]
     );
 
-    // Grid tiling only affects visible (non-minimized) windows on the active space.
+    // Grid tiling only affects visible (non-minimized) windows on the active space, ordered spatially.
     dispatch_menu_action(&mut app, MenuAction::TileGrid, area, &sink).unwrap();
     let expected_grid = tile_grid_rects(2, 120, 36);
     assert_eq!(
         sink.take(),
         vec![
             ClientMessage::MoveResizeWindow {
-                id: 1,
+                id: 2,
                 rect: expected_grid[0],
             },
             ClientMessage::MoveResizeWindow {
-                id: 2,
+                id: 1,
                 rect: expected_grid[1],
             },
         ]
@@ -2175,11 +2293,11 @@ fn tiling_and_cascade_menu_actions_dispatch_move_resize() {
         sink.take(),
         vec![
             ClientMessage::MoveResizeWindow {
-                id: 1,
+                id: 2,
                 rect: expected_cascade[0],
             },
             ClientMessage::MoveResizeWindow {
-                id: 2,
+                id: 1,
                 rect: expected_cascade[1],
             },
         ]
@@ -2227,13 +2345,25 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
         title_menu
             .items
             .iter()
-            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Left)))
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Left)))
     );
     assert!(
         title_menu
             .items
             .iter()
-            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Right)))
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Right)))
+    );
+    assert!(
+        title_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Top)))
+    );
+    assert!(
+        title_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Bottom)))
     );
     for space_id in 2..=8u64 {
         assert!(
@@ -2245,7 +2375,7 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
         );
     }
 
-    // Pill menu also includes Tile left/right and all Move to space entries, with no separators.
+    // Pill menu also includes Tile left/right/top/bottom and all Move to space entries, with no separators.
     app.open_pill_menu(1, area, 12);
     let pill_menu = app.menu.as_ref().unwrap();
     assert!(!pill_menu.rows().contains(&MenuRow::Separator));
@@ -2253,13 +2383,13 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
         pill_menu
             .items
             .iter()
-            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Left)))
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Left)))
     );
     assert!(
         pill_menu
             .items
             .iter()
-            .any(|i| i.action == Some(MenuAction::TileWindow(1, TileSide::Right)))
+            .any(|i| i.action == Some(MenuAction::TileWindow(1, SnapSlot::Right)))
     );
     for space_id in 2..=8u64 {
         assert!(
@@ -2270,11 +2400,17 @@ fn title_menu_has_move_to_space_and_tiling_parity_and_session_menu_lists_all_spa
         );
     }
 
-    // Main/session menu keeps grid & cascade actions and omits per-window Move to space entries
+    // Main/session menu keeps master+stack, grid & cascade actions and omits per-window Move to space entries
     // (window-specific moves live on the window title-bar and dock-pill context menus).
     app.open_main_menu(area);
     let main_menu = app.menu.as_ref().unwrap();
     assert!(!main_menu.rows().contains(&MenuRow::Separator));
+    assert!(
+        main_menu
+            .items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TileMasterStack))
+    );
     assert!(
         main_menu
             .items
@@ -3280,4 +3416,366 @@ fn open_menu_switches_immediately_on_right_click_and_propagates_client_cwd() {
             cwd: Some("/tmp/demo-cwd".to_string()),
         }]
     );
+}
+
+#[test]
+fn drag_to_edge_snap_previews_commits_and_unsnaps_on_drag() {
+    let area = Rect::new(0, 0, 120, 36);
+    let sink = MockSink::default();
+    let orig = RectDto {
+        x: 20,
+        y: 6,
+        width: 50,
+        height: 16,
+    };
+    let mut app = ClientApp::new(sample_snapshot(vec![sample_window(1, orig, 1, false)]));
+
+    // Snap zone detection covers left/right halves and corners, while leaving y=0 free
+    // so windows can be placed flush against the top edge without maximizing.
+    assert_eq!(detect_snap_slot(0, 15, 120, 36), Some(SnapSlot::Left));
+    assert_eq!(detect_snap_slot(119, 15, 120, 36), Some(SnapSlot::Right));
+    assert_eq!(detect_snap_slot(60, 0, 120, 36), None);
+    assert_eq!(detect_snap_slot(2, 0, 120, 36), None);
+    assert_eq!(detect_snap_slot(0, 0, 120, 36), Some(SnapSlot::TopLeft));
+    assert_eq!(
+        detect_snap_slot(119, 34, 120, 36),
+        Some(SnapSlot::BottomRight)
+    );
+    assert_eq!(detect_snap_slot(40, 15, 120, 36), None);
+
+    // Press title bar, drag to left edge -> preview outline renders at left half.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 35,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    sink.take();
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 0,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(app.active_snap_preview(area), Some(SnapSlot::Left));
+
+    let mut buf = Buffer::empty(area);
+    render_desktop(&mut buf, area, &app);
+    assert_eq!(buf[(0, 0)].symbol(), "╭");
+    assert_eq!(buf[(0, 0)].fg, ACCENT);
+    assert_eq!(buf[(1, 0)].symbol(), "┄");
+    assert_eq!(buf[(59, 0)].symbol(), "╮");
+    assert_eq!(buf[(0, 1)].symbol(), "┆");
+
+    // Releasing sends SnapWindow for the left half.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 0,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::SnapWindow {
+            id: 1,
+            slot: SnapSlot::Left,
+            desktop_cols: 120,
+            desktop_rows: 36,
+        }]
+    );
+
+    // Simulate daemon snapshot confirming snapped state with saved restore_rect.
+    app.snapshot.windows[0].rect = SnapSlot::Left.rect(120, 36);
+    app.snapshot.windows[0].snap = Some(SnapSlot::Left);
+    app.snapshot.windows[0].restore_rect = Some(orig);
+
+    // Dragging the snapped window away from the edge restores its original floating dimensions.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 25,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    sink.take();
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 45,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(app.snapshot.windows[0].rect.width, orig.width);
+    assert_eq!(app.snapshot.windows[0].rect.height, orig.height);
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 45,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    let msgs = sink.take();
+    assert_eq!(msgs.len(), 1);
+    match msgs[0] {
+        ClientMessage::MoveResizeWindow { id, rect } => {
+            assert_eq!(id, 1);
+            assert_eq!(rect.width, orig.width);
+            assert_eq!(rect.height, orig.height);
+        }
+        ref other => panic!("expected MoveResizeWindow, got {other:?}"),
+    }
+}
+
+#[test]
+fn linked_shared_border_resize_adjusts_adjacent_tiled_windows_together() {
+    let area = Rect::new(0, 0, 120, 36);
+    let sink = MockSink::default();
+    let left_rect = SnapSlot::Left.rect(120, 36);
+    let right_rect = SnapSlot::Right.rect(120, 36);
+    let mut app = ClientApp::new(sample_snapshot(vec![
+        sample_window(1, left_rect, 1, false),
+        sample_window(2, right_rect, 2, false),
+    ]));
+
+    // Grab the shared vertical border on window 1's right edge (x = 59) and drag right by +10.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 59,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    sink.take();
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 69,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+
+    assert_eq!(app.window(1).unwrap().rect.width, 70);
+    assert_eq!(app.window(2).unwrap().rect.x, 70);
+    assert_eq!(app.window(2).unwrap().rect.width, 50);
+
+    // Dragging too far right clamps at neighbor's MIN_WINDOW_WIDTH so neither overlaps nor shrinks below minimum.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 118,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert_eq!(app.window(1).unwrap().rect.width, 120 - MIN_WINDOW_WIDTH);
+    assert_eq!(app.window(2).unwrap().rect.x, 120 - MIN_WINDOW_WIDTH);
+    assert_eq!(app.window(2).unwrap().rect.width, MIN_WINDOW_WIDTH);
+
+    sink.take();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 69,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    let msgs = sink.take();
+    assert!(msgs.contains(&ClientMessage::MoveResizeWindow {
+        id: 1,
+        rect: RectDto {
+            x: 0,
+            y: 0,
+            width: 70,
+            height: 35,
+        },
+    }));
+    assert!(msgs.contains(&ClientMessage::MoveResizeWindow {
+        id: 2,
+        rect: RectDto {
+            x: 70,
+            y: 0,
+            width: 50,
+            height: 35,
+        },
+    }));
+}
+
+#[test]
+fn tile_layouts_sync_stale_desktop_size_and_unfocused_hover_does_not_leak_mouse_motion() {
+    let area = Rect::new(0, 0, 103, 60);
+    let sink = MockSink::default();
+    let mut w1 = sample_window(
+        1,
+        RectDto {
+            x: 0,
+            y: 0,
+            width: 59,
+            height: 59,
+        },
+        2,
+        false,
+    );
+    let mut w2 = sample_window(
+        2,
+        RectDto {
+            x: 59,
+            y: 0,
+            width: 44,
+            height: 59,
+        },
+        1,
+        false,
+    );
+    w1.modes.mouse_mode = MouseMode::AnyMotion;
+    w2.modes.mouse_mode = MouseMode::AnyMotion;
+    let mut snap = sample_snapshot(vec![w1, w2]);
+    // Simulate a stale daemon desktop size narrower than the live terminal area (e.g. 99 vs 103).
+    snap.desktop_cols = 99;
+    snap.desktop_rows = 60;
+    snap.spaces[0].focused_window = Some(1);
+    let mut app = ClientApp::new(snap);
+
+    dispatch_menu_action(&mut app, MenuAction::TileMasterStack, area, &sink).unwrap();
+    let msgs = sink.take();
+    assert_eq!(
+        msgs[0],
+        ClientMessage::DesktopResize {
+            desktop_cols: 103,
+            desktop_rows: 60,
+        },
+        "must sync daemon desktop bounds before sending layout MoveResizeWindow rects"
+    );
+
+    // Hovering inside unfocused window #2 must not stream DECSET 1003 mouse motion to it,
+    // while hovering inside focused window #1 does.
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 70,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(
+        sink.take().is_empty(),
+        "passive hover over unfocused pane must not forward SGR motion bytes"
+    );
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        },
+        area,
+        &sink,
+    )
+    .unwrap();
+    assert!(matches!(
+        sink.take().as_slice(),
+        [ClientMessage::PtyInput { id: 1, .. }]
+    ));
+}
+
+#[test]
+fn exited_focused_window_dismisses_on_enter_esc_or_q() {
+    let sink = MockSink::default();
+    let size = Size::new(100, 30);
+    let mut win = sample_window(
+        1,
+        RectDto {
+            x: 2,
+            y: 1,
+            width: 50,
+            height: 15,
+        },
+        1,
+        false,
+    );
+    win.exited = true;
+    win.exit_code = Some(1);
+    let mut app = ClientApp::new(sample_snapshot(vec![win]));
+
+    // Ordinary keys are ignored on a dead PTY; Enter/Esc/q dismiss the window.
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert!(sink.take().is_empty());
+
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('q')] {
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &sink,
+            size,
+        )
+        .unwrap();
+        assert_eq!(sink.take(), vec![ClientMessage::CloseWindow { id: 1 }]);
+    }
 }

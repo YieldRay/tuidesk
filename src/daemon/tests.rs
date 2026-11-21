@@ -3,7 +3,8 @@ use crate::daemon::shell::discover_system_shells;
 use crate::daemon::window::hash_cells;
 use crate::endpoint::{SessionEndpoint, discover_active_sessions_in_dir, query_running_session};
 use crate::protocol::{
-    CellColor, CellSnapshot, ClientMessage, ServerMessage, SessionSnapshot, read_frame, write_frame,
+    CellColor, CellSnapshot, ClientMessage, RectDto, ServerMessage, SessionSnapshot, SnapSlot,
+    read_frame, write_frame,
 };
 use interprocess::local_socket::prelude::*;
 use std::path::{Path, PathBuf};
@@ -542,8 +543,23 @@ fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
             .iter()
             .any(|w| w.id == fail_win && w.exited && w.exit_code == Some(7))
     });
+    // Request a full snapshot in case the exit-status broadcast elided already-shipped cells.
+    let held_full = if held
+        .windows
+        .iter()
+        .any(|w| w.id == fail_win && !w.cells.is_empty())
+    {
+        held
+    } else {
+        read_snapshot_until(&mut harness.client, true, |s| {
+            s.windows
+                .iter()
+                .any(|w| w.id == fail_win && !w.cells.is_empty())
+        })
+    };
     assert!(
-        held.windows
+        held_full
+            .windows
             .iter()
             .any(|w| w.id == fail_win && window_text(&w.cells).contains("ERR_VISIBLE_42"))
     );
@@ -949,4 +965,244 @@ fn windows_inherit_client_cwd_and_forward_cursor_style_and_osc52() {
 
     harness.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapped_window_preserves_restore_rect_and_reflows_on_desktop_resize() {
+    let mut harness = TestDaemon::start("snap");
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::Attach {
+            desktop_cols: 100,
+            desktop_rows: 30,
+            cwd: None,
+        },
+    )
+    .unwrap();
+    let initial = read_snapshot_until(&mut harness.client, false, |s| !s.windows.is_empty());
+    let win_id = initial.windows[0].id;
+    let orig_rect = initial.windows[0].rect;
+
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::SnapWindow {
+            id: win_id,
+            slot: SnapSlot::Left,
+            desktop_cols: 100,
+            desktop_rows: 30,
+        },
+    )
+    .unwrap();
+    let snapped = read_snapshot_until(&mut harness.client, false, |s| {
+        s.windows
+            .iter()
+            .any(|w| w.id == win_id && w.snap == Some(SnapSlot::Left))
+    });
+    let w = snapped.windows.iter().find(|w| w.id == win_id).unwrap();
+    assert_eq!(w.rect, SnapSlot::Left.rect(100, 30));
+    assert_eq!(w.restore_rect, Some(orig_rect));
+
+    // Resizing the host terminal reflows the snapped window to the new left half.
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::DesktopResize {
+            desktop_cols: 140,
+            desktop_rows: 40,
+        },
+    )
+    .unwrap();
+    let resized = read_snapshot_until(&mut harness.client, false, |s| {
+        s.desktop_cols == 140
+            && s.windows
+                .iter()
+                .any(|w| w.id == win_id && w.rect.width == 70 && w.rect.height == 39)
+    });
+    let w2 = resized.windows.iter().find(|w| w.id == win_id).unwrap();
+    assert_eq!(w2.snap, Some(SnapSlot::Left));
+    assert_eq!(w2.restore_rect, Some(orig_rect));
+
+    // Moving the window freely clears snap and restore_rect.
+    let free_rect = RectDto {
+        x: 10,
+        y: 4,
+        width: 50,
+        height: 15,
+    };
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::MoveResizeWindow {
+            id: win_id,
+            rect: free_rect,
+        },
+    )
+    .unwrap();
+    let moved = read_snapshot_until(&mut harness.client, false, |s| {
+        s.windows
+            .iter()
+            .any(|w| w.id == win_id && w.snap.is_none() && w.rect == free_rect)
+    });
+    let w3 = moved.windows.iter().find(|w| w.id == win_id).unwrap();
+    assert_eq!(w3.restore_rect, None);
+
+    harness.shutdown();
+}
+
+#[test]
+fn client_outbox_coalesces_snapshots_while_preserving_elided_cells_and_control_order() {
+    use crate::daemon::state::ClientOutbox;
+    use crate::protocol::{
+        CursorStyle, MouseEncoding, MouseMode, SpaceSnapshot, TerminalModes, WindowSnapshot,
+    };
+
+    let make_snap = |desktop_cols: u16, cells: Vec<CellSnapshot>| SessionSnapshot {
+        session_name: "default".into(),
+        desktop_cols,
+        desktop_rows: 20,
+        active_space: 1,
+        spaces: vec![SpaceSnapshot {
+            id: 1,
+            name: "1".into(),
+            focused_window: Some(1),
+            window_count: 1,
+            busy_count: 0,
+            alert_count: 0,
+        }],
+        available_shells: Vec::new(),
+        windows: vec![WindowSnapshot {
+            id: 1,
+            space: 1,
+            title: "sh".into(),
+            rect: RectDto {
+                x: 0,
+                y: 0,
+                width: 22,
+                height: 6,
+            },
+            restore_rect: None,
+            snap: None,
+            minimized: false,
+            maximized: false,
+            z_order: 1,
+            exited: false,
+            exit_code: None,
+            busy: false,
+            has_alert: false,
+            rows: 4,
+            cols: 20,
+            cells,
+            modes: TerminalModes {
+                cursor_row: 0,
+                cursor_col: 0,
+                cursor_style: CursorStyle::Default,
+                hide_cursor: false,
+                application_cursor: false,
+                application_keypad: false,
+                bracketed_paste: false,
+                mouse_mode: MouseMode::None,
+                mouse_encoding: MouseEncoding::Sgr,
+                scrollback: 0,
+                scrollback_len: 0,
+            },
+        }],
+    };
+
+    let outbox = ClientOutbox::new();
+    let sample_cells = vec![CellSnapshot {
+        text: "A".into(),
+        fg: CellColor::Default,
+        bg: CellColor::Default,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        inverse: false,
+        wide_continuation: false,
+    }];
+    assert!(outbox.send(ServerMessage::Snapshot(make_snap(80, sample_cells.clone()))));
+    // Newer snapshot has elided cells; coalescing must preserve the earlier frame's cells.
+    assert!(outbox.send(ServerMessage::Snapshot(make_snap(90, Vec::new()))));
+    assert!(outbox.send(ServerMessage::CopyToClipboard {
+        target: "c".into(),
+        data: "aGk=".into(),
+    }));
+
+    // Control messages are delivered before snapshots and never dropped.
+    assert!(matches!(
+        outbox.recv(),
+        Some(ServerMessage::CopyToClipboard { .. })
+    ));
+    match outbox.recv() {
+        Some(ServerMessage::Snapshot(snap)) => {
+            assert_eq!(snap.desktop_cols, 90);
+            assert_eq!(snap.windows[0].cells, sample_cells);
+        }
+        other => panic!("expected coalesced Snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn broadcast_delay_coalesces_pty_bursts_and_honors_sync_update_mode() {
+    use crate::daemon::event_loop::next_broadcast_delay;
+
+    let base = Instant::now();
+    let old_broadcast = base - Duration::from_millis(50);
+
+    // Mid-burst (0ms after first chunk): waits for the 2ms quiet window instead of tearing.
+    let mid_burst = next_broadcast_delay(base, old_broadcast, Some(base), Some(base), false);
+    assert_eq!(mid_burst, Duration::from_millis(2));
+
+    // After 2ms of quiet following the last chunk: ready immediately.
+    let quiet = next_broadcast_delay(
+        base + Duration::from_millis(2),
+        old_broadcast,
+        Some(base),
+        Some(base),
+        false,
+    );
+    assert!(quiet.is_zero());
+
+    // Continuous flood that never goes quiet still broadcasts once the 6ms max cap is reached.
+    let flood_capped = next_broadcast_delay(
+        base + Duration::from_millis(6),
+        old_broadcast,
+        Some(base),
+        Some(base + Duration::from_millis(6)),
+        false,
+    );
+    assert!(flood_capped.is_zero());
+
+    // Active DECSET 2026 synchronized output holds broadcast until it ends (or hits 32ms cap).
+    let sync_hold = next_broadcast_delay(
+        base + Duration::from_millis(5),
+        old_broadcast,
+        Some(base),
+        Some(base),
+        true,
+    );
+    assert_eq!(sync_hold, Duration::from_millis(27));
+}
+
+#[test]
+fn vt_callbacks_track_decset_2026_synchronized_output() {
+    use crate::daemon::window::VtCallbacks;
+    use std::num::NonZeroU16;
+
+    let callbacks = VtCallbacks {
+        title: None,
+        pending_responses: Vec::new(),
+        pending_clipboard: Vec::new(),
+        bell_rung: false,
+        sync_update_active: false,
+    };
+    let mut parser = vt100::Parser::new_with_callbacks(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        0,
+        callbacks,
+    );
+    assert!(!parser.callbacks().sync_update_active);
+    parser.process(b"\x1b[?2026hhello");
+    assert!(parser.callbacks().sync_update_active);
+    parser.process(b" world\x1b[?2026l");
+    assert!(!parser.callbacks().sync_update_active);
 }

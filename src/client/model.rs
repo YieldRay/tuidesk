@@ -1,7 +1,7 @@
 //! UI model types: hit regions, menus, dialogs, resize edges, and keyboard-routing states.
 
 use crate::client::text::display_width;
-use crate::protocol::{DOCK_HEIGHT, RectDto, SpaceId, WindowId};
+use crate::protocol::{DOCK_HEIGHT, RectDto, SnapSlot, SpaceId, WindowId};
 use ratatui::layout::Rect;
 
 /// Window control placement follows the host platform's desktop convention.
@@ -30,6 +30,20 @@ pub fn button_columns(rect: RectDto, style: ButtonStyle) -> Option<(u16, u16, u1
         ButtonStyle::Mac => (rect.x + 4, rect.x + 6, rect.x + 2),
         ButtonStyle::Windows => (right - 6, right - 4, right - 2),
     })
+}
+
+/// Inclusive horizontal span `(start_col, end_col)` of the 3-button cluster on the top border
+/// (buttons plus the 1-cell spaces between and around them).
+pub(crate) fn button_cluster_span(rect: RectDto, style: ButtonStyle) -> Option<(u16, u16)> {
+    let (min_col, max_col, close_col) = button_columns(rect, style)?;
+    let first = min_col.min(max_col).min(close_col);
+    let last = min_col.max(max_col).max(close_col);
+    let left_bound = rect.x.saturating_add(1);
+    let right_bound = rect.x.saturating_add(rect.width).saturating_sub(2);
+    Some((
+        first.saturating_sub(1).max(left_bound),
+        last.saturating_add(1).min(right_bound),
+    ))
 }
 
 /// Label and `(start_col, end_col_exclusive, row)` bounds of the bottom-right scrollback
@@ -70,13 +84,6 @@ pub(crate) fn scrollback_badge_layout(
     let start_x = inner_right.saturating_sub(label_width);
     let badge_row = bottom.saturating_sub(1);
     Some((label, start_x, inner_right, badge_row))
-}
-
-/// Which half of the desktop a window is tiled onto.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TileSide {
-    Left,
-    Right,
 }
 
 /// Which edges of a window are being dragged during a resize operation.
@@ -120,6 +127,7 @@ pub(crate) enum ChromeHoverTarget {
     WindowClose(WindowId),
     WindowMinimize(WindowId),
     WindowMaximize(WindowId),
+    WindowControlCluster(WindowId),
     WindowScrollReset(WindowId),
     WindowResizeEdge(WindowId, ResizeEdges),
     DockMenu,
@@ -220,8 +228,9 @@ pub(crate) enum MenuAction {
     ShowWindow(WindowId),
     MaximizeWindow(WindowId),
     RestoreWindow(WindowId),
-    TileWindow(WindowId, TileSide),
+    TileWindow(WindowId, SnapSlot),
     CloseWindow(WindowId),
+    TileMasterStack,
     TileGrid,
     CascadeWindows,
     HideAllWindows,

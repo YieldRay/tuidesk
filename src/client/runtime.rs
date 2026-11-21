@@ -4,7 +4,7 @@ use crate::client::app::ClientApp;
 use crate::client::clipboard::write_osc52;
 use crate::client::dock::layout_dock_items;
 use crate::client::keyboard::{handle_key_event, handle_paste};
-use crate::client::model::ConfirmTarget;
+use crate::client::model::{ConfirmTarget, KeyRoute};
 use crate::client::mouse::handle_mouse_event;
 use crate::client::render::{place_cursor, render_desktop};
 use crate::endpoint::{SessionEndpoint, connect_or_spawn_daemon};
@@ -26,12 +26,59 @@ use crossterm::{cursor, execute};
 use interprocess::local_socket::Stream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::Rect;
-use std::io::{self, Stdout};
+use ratatui::layout::{Rect, Size};
+use std::io::{self, Stdout, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Accumulates an entire frame (`BeginSynchronizedUpdate` .. diff .. cursor style ..
+/// `EndSynchronizedUpdate`) in memory so `ratatui::Terminal::draw`'s internal `flush()` never
+/// splits a synchronized update, and flushes the whole frame to stdout in one write.
+#[derive(Clone)]
+struct FrameStdout {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl FrameStdout {
+    fn new() -> Self {
+        Self {
+            buf: Arc::new(Mutex::new(Vec::with_capacity(64 * 1024))),
+        }
+    }
+
+    fn flush_frame(&self) -> io::Result<()> {
+        let mut buf = self
+            .buf
+            .lock()
+            .map_err(|_| io::Error::other("frame buffer lock poisoned"))?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&buf)?;
+        stdout.flush()?;
+        buf.clear();
+        Ok(())
+    }
+}
+
+impl Write for FrameStdout {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut buf = self
+            .buf
+            .lock()
+            .map_err(|_| io::Error::other("frame buffer lock poisoned"))?;
+        buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // Deferred until `flush_frame()` after `EndSynchronizedUpdate`.
+        Ok(())
+    }
+}
 
 /// Outbound command transport from the client UI to the daemon.
 pub(crate) trait MessageSink {
@@ -107,117 +154,123 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
         cwd: client_cwd.clone(),
     })?;
 
-    enum DaemonFrame {
-        Message(ServerMessage),
-        Error(String),
+    enum LoopEvent {
+        DaemonMessage(ServerMessage),
+        DaemonError(String),
+        DaemonClosed,
+        Terminal(Event),
+        TerminalError(String),
     }
 
-    let (msg_tx, msg_rx): (mpsc::Sender<DaemonFrame>, Receiver<DaemonFrame>) = mpsc::channel();
+    let (loop_tx, loop_rx): (mpsc::Sender<LoopEvent>, Receiver<LoopEvent>) = mpsc::channel();
+    let ipc_tx = loop_tx.clone();
     let read_stream = Arc::clone(&stream);
     thread::spawn(move || {
         let mut r: &Stream = &read_stream;
         loop {
             match read_frame::<_, ServerMessage>(&mut r) {
                 Ok(Some(msg)) => {
-                    if msg_tx.send(DaemonFrame::Message(msg)).is_err() {
+                    if ipc_tx.send(LoopEvent::DaemonMessage(msg)).is_err() {
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    let _ = ipc_tx.send(LoopEvent::DaemonClosed);
+                    break;
+                }
                 Err(err) => {
-                    let _ =
-                        msg_tx.send(DaemonFrame::Error(format!("IPC error from daemon: {err}")));
+                    let _ = ipc_tx.send(LoopEvent::DaemonError(format!(
+                        "IPC error from daemon: {err}"
+                    )));
                     break;
                 }
             }
         }
     });
 
-    let initial_snapshot = match msg_rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => snap,
-        Ok(DaemonFrame::Message(ServerMessage::CopyToClipboard { .. })) => SessionSnapshot {
-            session_name: endpoint.session_name.clone(),
-            desktop_cols: cols,
-            desktop_rows: rows,
-            active_space: 1,
-            spaces: vec![SpaceSnapshot {
-                id: 1,
-                name: "1".to_string(),
-                focused_window: None,
-                window_count: 0,
-                busy_count: 0,
-                alert_count: 0,
-            }],
-            available_shells: Vec::new(),
-            windows: Vec::new(),
-        },
-        Ok(DaemonFrame::Message(ServerMessage::Error(e))) => anyhow::bail!(e),
-        Ok(DaemonFrame::Message(ServerMessage::ShuttingDown)) => return Ok(()),
-        Ok(DaemonFrame::Error(e)) => anyhow::bail!(
+    let empty_fallback = || SessionSnapshot {
+        session_name: endpoint.session_name.clone(),
+        desktop_cols: cols,
+        desktop_rows: rows,
+        active_space: 1,
+        spaces: vec![SpaceSnapshot {
+            id: 1,
+            name: "1".to_string(),
+            focused_window: None,
+            window_count: 0,
+            busy_count: 0,
+            alert_count: 0,
+        }],
+        available_shells: Vec::new(),
+        windows: Vec::new(),
+    };
+
+    let initial_snapshot = match loop_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(LoopEvent::DaemonMessage(ServerMessage::Snapshot(snap))) => snap,
+        Ok(LoopEvent::DaemonMessage(ServerMessage::CopyToClipboard { .. })) => empty_fallback(),
+        Ok(LoopEvent::DaemonMessage(ServerMessage::Error(e))) => anyhow::bail!(e),
+        Ok(LoopEvent::DaemonMessage(ServerMessage::ShuttingDown)) => return Ok(()),
+        Ok(LoopEvent::DaemonError(e)) => anyhow::bail!(
             "{e} (restart session '{}' with `tuidesk kill {}` if a daemon from an older build is running)",
             endpoint.session_name,
             endpoint.session_name
         ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Ok(LoopEvent::DaemonClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
             anyhow::bail!(
                 "daemon for session '{}' disconnected before sending an initial snapshot",
                 endpoint.session_name
             );
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => SessionSnapshot {
-            session_name: endpoint.session_name.clone(),
-            desktop_cols: cols,
-            desktop_rows: rows,
-            active_space: 1,
-            spaces: vec![SpaceSnapshot {
-                id: 1,
-                name: "1".to_string(),
-                focused_window: None,
-                window_count: 0,
-                busy_count: 0,
-                alert_count: 0,
-            }],
-            available_shells: Vec::new(),
-            windows: Vec::new(),
-        },
+        Ok(LoopEvent::Terminal(_))
+        | Ok(LoopEvent::TerminalError(_))
+        | Err(mpsc::RecvTimeoutError::Timeout) => empty_fallback(),
     };
 
     let _guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(io::stdout());
+    // Spawn the terminal input reader only after entering raw mode so both IPC snapshots and
+    // keyboard/mouse events wake the main loop immediately with zero polling jitter.
+    let input_tx = loop_tx;
+    thread::spawn(move || {
+        loop {
+            match event::read() {
+                Ok(ev) => {
+                    if input_tx.send(LoopEvent::Terminal(ev)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = input_tx.send(LoopEvent::TerminalError(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let frame_out = FrameStdout::new();
+    let backend = CrosstermBackend::new(frame_out.clone());
     let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
 
     let mut app = ClientApp::with_cwd(initial_snapshot, client_cwd);
     let mut needs_redraw = true;
     let mut active_cursor_style = CursorStyle::Default;
+    let mut last_reported_size = (cols, rows);
+    let mut last_size_check = Instant::now();
+    const SIZE_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
 
     loop {
-        loop {
-            match msg_rx.try_recv() {
-                Ok(DaemonFrame::Message(ServerMessage::Snapshot(snap))) => {
-                    app.apply_snapshot(snap);
-                    needs_redraw = true;
-                }
-                Ok(DaemonFrame::Message(ServerMessage::CopyToClipboard { target, data })) => {
-                    app.pending_clipboard.push((target, data));
-                }
-                Ok(DaemonFrame::Message(ServerMessage::Error(msg))) => {
-                    app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
-                    needs_redraw = true;
-                }
-                Ok(DaemonFrame::Message(ServerMessage::ShuttingDown)) => {
-                    app.should_detach = true;
-                    break;
-                }
-                Ok(DaemonFrame::Error(err)) => {
-                    drop(terminal);
-                    drop(_guard);
-                    anyhow::bail!("{err}");
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.should_detach = true;
-                    break;
-                }
+        if last_size_check.elapsed() >= SIZE_RECONCILE_INTERVAL {
+            last_size_check = Instant::now();
+            // Reconcile terminal size even if a SIGWINCH / Resize event was missed (e.g. a
+            // scrollbar toggling in the host terminal or a resize during startup).
+            if let Ok(sz) = terminal.size()
+                && (sz.width, sz.height) != last_reported_size
+            {
+                last_reported_size = (sz.width, sz.height);
+                sender.send(&ClientMessage::DesktopResize {
+                    desktop_cols: sz.width,
+                    desktop_rows: sz.height,
+                })?;
+                needs_redraw = true;
             }
         }
 
@@ -240,36 +293,107 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
         }
 
         if needs_redraw {
-            draw_frame(&mut terminal, &mut app, &mut active_cursor_style)?;
+            draw_frame(
+                &mut terminal,
+                &frame_out,
+                &mut app,
+                &mut active_cursor_style,
+            )?;
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(10))? {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    handle_key_event(&mut app, key, &sender, terminal.size()?)?;
+        // Block until either a daemon snapshot or terminal input arrives (or the next housekeeping
+        // timer fires), then drain every immediately queued event before painting one clean frame.
+        let wait_timeout = app
+            .status_notice
+            .as_ref()
+            .map(|(_, exp)| exp.saturating_duration_since(Instant::now()))
+            .map_or(SIZE_RECONCILE_INTERVAL, |t| t.min(SIZE_RECONCILE_INTERVAL));
+        let first_event = match loop_rx.recv_timeout(wait_timeout) {
+            Ok(ev) => Some(ev),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                app.should_detach = true;
+                None
+            }
+        };
+
+        let mut next_event = first_event;
+        const MAX_EVENTS_PER_TICK: usize = 128;
+        let mut processed = 0usize;
+        while let Some(ev) = next_event {
+            match ev {
+                LoopEvent::DaemonMessage(ServerMessage::Snapshot(snap)) => {
+                    app.apply_snapshot(snap);
                     needs_redraw = true;
                 }
-                Event::Mouse(mouse) => {
-                    let sz = terminal.size()?;
-                    let area = Rect::new(0, 0, sz.width, sz.height);
-                    if handle_mouse_event(&mut app, mouse, area, &sender)? {
+                LoopEvent::DaemonMessage(ServerMessage::CopyToClipboard { target, data }) => {
+                    app.pending_clipboard.push((target, data));
+                }
+                LoopEvent::DaemonMessage(ServerMessage::Error(msg)) => {
+                    app.status_notice = Some((msg, Instant::now() + Duration::from_secs(4)));
+                    needs_redraw = true;
+                }
+                LoopEvent::DaemonMessage(ServerMessage::ShuttingDown) | LoopEvent::DaemonClosed => {
+                    app.should_detach = true;
+                    break;
+                }
+                LoopEvent::DaemonError(err) => {
+                    drop(terminal);
+                    drop(_guard);
+                    anyhow::bail!("{err}");
+                }
+                LoopEvent::TerminalError(err) => {
+                    drop(terminal);
+                    drop(_guard);
+                    anyhow::bail!("terminal input error: {err}");
+                }
+                LoopEvent::Terminal(term_ev) => match term_ev {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let was_window_route = app.key_route() == KeyRoute::Window;
+                        let had_selection = app.selection.is_some();
+                        let sz = Size::new(last_reported_size.0, last_reported_size.1);
+                        handle_key_event(&mut app, key, &sender, sz)?;
+                        // Forwarded PTY keys repaint when the daemon sends back the updated screen;
+                        // only redraw immediately if local UI chrome or selection changed.
+                        if !was_window_route || had_selection {
+                            needs_redraw = true;
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        let area = Rect::new(0, 0, last_reported_size.0, last_reported_size.1);
+                        if handle_mouse_event(&mut app, mouse, area, &sender)? {
+                            needs_redraw = true;
+                        }
+                    }
+                    Event::Paste(text) => {
+                        let was_window_route = app.key_route() == KeyRoute::Window;
+                        let had_selection = app.selection.is_some();
+                        handle_paste(&mut app, &text, &sender)?;
+                        if !was_window_route || had_selection {
+                            needs_redraw = true;
+                        }
+                    }
+                    Event::Resize(w, h) => {
+                        last_reported_size = (w, h);
+                        last_size_check = Instant::now();
+                        sender.send(&ClientMessage::DesktopResize {
+                            desktop_cols: w,
+                            desktop_rows: h,
+                        })?;
                         needs_redraw = true;
                     }
-                }
-                Event::Paste(text) => {
-                    handle_paste(&mut app, &text, &sender)?;
-                    needs_redraw = true;
-                }
-                Event::Resize(w, h) => {
-                    sender.send(&ClientMessage::DesktopResize {
-                        desktop_cols: w,
-                        desktop_rows: h,
-                    })?;
-                    needs_redraw = true;
-                }
-                _ => {}
+                    _ => {}
+                },
             }
+            if app.should_detach {
+                break;
+            }
+            processed += 1;
+            if processed >= MAX_EVENTS_PER_TICK {
+                break;
+            }
+            next_event = loop_rx.try_recv().ok();
         }
     }
 
@@ -303,14 +427,15 @@ fn map_cursor_style(style: CursorStyle) -> SetCursorStyle {
 }
 
 fn draw_frame(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<FrameStdout>>,
+    frame_out: &FrameStdout,
     app: &mut ClientApp,
     active_cursor_style: &mut CursorStyle,
 ) -> Result<()> {
-    let mut stdout = io::stdout();
-    // Synchronized update keeps terminals from painting a half-composited frame, which prevents
-    // visible flicker while dragging windows.
-    let _ = execute!(stdout, BeginSynchronizedUpdate);
+    // Synchronized update keeps terminals from painting a half-composited frame, and buffering
+    // the entire frame inside `FrameStdout` ensures `[BSU ... diff ... cursor ... ESU]` flushes
+    // to stdout in a single atomic write regardless of frame size.
+    let _ = crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
     terminal.draw(|frame| {
         let area = frame.area();
         app.dock_items = layout_dock_items(&app.snapshot, area);
@@ -319,10 +444,11 @@ fn draw_frame(
     })?;
     let next_style = desired_cursor_style(app);
     if next_style != *active_cursor_style {
-        let _ = execute!(stdout, map_cursor_style(next_style));
+        let _ = crossterm::queue!(terminal.backend_mut(), map_cursor_style(next_style));
         *active_cursor_style = next_style;
     }
-    let _ = execute!(stdout, EndSynchronizedUpdate);
+    let _ = crossterm::queue!(terminal.backend_mut(), EndSynchronizedUpdate);
+    frame_out.flush_frame()?;
     Ok(())
 }
 

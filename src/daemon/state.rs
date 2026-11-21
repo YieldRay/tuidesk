@@ -7,12 +7,95 @@ use crate::protocol::{
     SessionSnapshot, ShellInfo, SpaceId, SpaceSnapshot, WindowId, WindowSnapshot,
 };
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
+struct OutboxInner {
+    control: VecDeque<ServerMessage>,
+    latest_snapshot: Option<SessionSnapshot>,
+    closed: bool,
+}
+
+/// Per-client outbound queue that delivers control messages in order while coalescing
+/// `ServerMessage::Snapshot` frames so a slow terminal never builds up stale frame latency.
+#[derive(Clone)]
+pub(crate) struct ClientOutbox {
+    inner: Arc<(Mutex<OutboxInner>, Condvar)>,
+}
+
+impl ClientOutbox {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(OutboxInner::default()), Condvar::new())),
+        }
+    }
+
+    pub(crate) fn send(&self, msg: ServerMessage) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let Ok(mut state) = lock.lock() else {
+            return false;
+        };
+        if state.closed {
+            return false;
+        }
+        match msg {
+            ServerMessage::Snapshot(mut incoming) => {
+                // If an older unsent snapshot is being replaced, carry over any non-empty cell
+                // grids that the newer snapshot elided as unchanged — only for windows on the
+                // active space (inactive spaces intentionally omit their grids).
+                if let Some(prev) = state.latest_snapshot.take() {
+                    let active = incoming.active_space;
+                    for win in &mut incoming.windows {
+                        if win.space == active
+                            && win.cells.is_empty()
+                            && let Some(old) = prev.windows.iter().find(|w| w.id == win.id)
+                            && old.rows == win.rows
+                            && old.cols == win.cols
+                            && !old.cells.is_empty()
+                        {
+                            win.cells = old.cells.clone();
+                        }
+                    }
+                }
+                state.latest_snapshot = Some(incoming);
+            }
+            other => state.control.push_back(other),
+        }
+        cvar.notify_one();
+        true
+    }
+
+    pub(crate) fn recv(&self) -> Option<ServerMessage> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().ok()?;
+        loop {
+            if let Some(msg) = state.control.pop_front() {
+                return Some(msg);
+            }
+            if let Some(snap) = state.latest_snapshot.take() {
+                return Some(ServerMessage::Snapshot(snap));
+            }
+            if state.closed {
+                return None;
+            }
+            state = cvar.wait(state).ok()?;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 pub(crate) struct ClientConnection {
-    pub(crate) tx: Sender<ServerMessage>,
+    pub(crate) tx: ClientOutbox,
     pub(crate) attached: bool,
     pub(crate) cwd: Option<String>,
 }
@@ -36,7 +119,11 @@ pub(crate) struct SessionState {
     pub(crate) available_shells: Vec<ShellInfo>,
     pub(crate) windows: Vec<ManagedWindow>,
     pub(crate) clients: HashMap<u64, ClientConnection>,
+    /// True when PTY output arrived and needs screen diffing/broadcasting.
     pub(crate) dirty: bool,
+    /// True when non-cell session state (layout, spaces, focus, titles, alerts, exits) changed,
+    /// forcing a snapshot broadcast even if terminal cell grids are unchanged.
+    pub(crate) metadata_dirty: bool,
     pub(crate) needs_full_broadcast: bool,
     pub(crate) shutdown: bool,
     #[cfg(windows)]
@@ -62,6 +149,7 @@ impl SessionState {
             windows: Vec::new(),
             clients: HashMap::new(),
             dirty: false,
+            metadata_dirty: true,
             needs_full_broadcast: true,
             shutdown: false,
             #[cfg(windows)]
@@ -102,8 +190,21 @@ impl SessionState {
         }
     }
 
-    pub(crate) fn snapshot(&mut self, force_cells: bool) -> SessionSnapshot {
+    pub(crate) fn mark_metadata_dirty(&mut self) {
+        self.dirty = true;
+        self.metadata_dirty = true;
+    }
+
+    pub(crate) fn any_visible_sync_update_active(&self) -> bool {
         let active = self.active_space;
+        self.windows
+            .iter()
+            .any(|w| w.space == active && !w.minimized && w.sync_update_active())
+    }
+
+    pub(crate) fn snapshot(&mut self, force_cells: bool) -> (SessionSnapshot, bool) {
+        let active = self.active_space;
+        let mut any_visual_changed = false;
         let mut windows: Vec<WindowSnapshot> = self
             .windows
             .iter_mut()
@@ -111,7 +212,12 @@ impl SessionState {
                 // Cells are only shipped for the visible space; the client keeps its
                 // cached grid for everything else and a switch forces a full refresh.
                 let visible = w.space == active;
-                w.snapshot(if visible { force_cells } else { false }, visible)
+                let (win_snap, visual_changed) =
+                    w.snapshot(if visible { force_cells } else { false }, visible);
+                if visual_changed {
+                    any_visual_changed = true;
+                }
+                win_snap
             })
             .collect();
         windows.sort_by_key(|w| w.z_order);
@@ -145,15 +251,18 @@ impl SessionState {
             })
             .collect();
 
-        SessionSnapshot {
-            session_name: self.session_name.clone(),
-            desktop_cols: self.desktop_cols,
-            desktop_rows: self.desktop_rows,
-            active_space: active,
-            spaces,
-            available_shells: self.available_shells.clone(),
-            windows,
-        }
+        (
+            SessionSnapshot {
+                session_name: self.session_name.clone(),
+                desktop_cols: self.desktop_cols,
+                desktop_rows: self.desktop_rows,
+                active_space: active,
+                spaces,
+                available_shells: self.available_shells.clone(),
+                windows,
+            },
+            any_visual_changed,
+        )
     }
 
     pub(crate) fn has_attached_clients(&self) -> bool {
@@ -169,30 +278,49 @@ impl SessionState {
     pub(crate) fn broadcast_snapshot(&mut self) {
         if !self.has_attached_clients() {
             self.dirty = false;
+            self.metadata_dirty = false;
             return;
         }
         let force_cells = std::mem::take(&mut self.needs_full_broadcast);
-        let snap = self.snapshot(force_cells);
+        let metadata_changed = std::mem::take(&mut self.metadata_dirty);
+        let (snap, visual_changed) = self.snapshot(force_cells);
+        self.dirty = false;
+        // Skip empty IPC broadcasts when PTY output rewrote identical cells (e.g. a game HUD
+        // redrawing unchanged digits at 30 FPS) so clients do not burn empty terminal frames.
+        if !force_cells && !metadata_changed && !visual_changed {
+            return;
+        }
+        let attached_ids: Vec<u64> = self
+            .clients
+            .iter()
+            .filter_map(|(&cid, conn)| conn.attached.then_some(cid))
+            .collect();
         let mut dead = Vec::new();
-        for (&cid, conn) in &self.clients {
-            if !conn.attached {
+        let last_idx = attached_ids.len().saturating_sub(1);
+        let mut snap = Some(snap);
+        for (idx, cid) in attached_ids.into_iter().enumerate() {
+            let Some(conn) = self.clients.get(&cid) else {
                 continue;
-            }
-            if conn.tx.send(ServerMessage::Snapshot(snap.clone())).is_err() {
+            };
+            let payload = if idx == last_idx {
+                snap.take().expect("snapshot available for last client")
+            } else {
+                snap.as_ref().expect("snapshot available").clone()
+            };
+            if !conn.tx.send(ServerMessage::Snapshot(payload)) {
                 dead.push(cid);
             }
         }
         for cid in dead {
             self.clients.remove(&cid);
         }
-        self.dirty = false;
     }
 
     pub(crate) fn send_snapshot_to_client(&mut self, client_id: u64) {
         // Force cells so the requester always gets a complete grid.
-        let snap = self.snapshot(true);
+        let (snap, _) = self.snapshot(true);
         if let Some(conn) = self.clients.get(&client_id)
-            && conn.tx.send(ServerMessage::Snapshot(snap)).is_err()
+            && !conn.tx.send(ServerMessage::Snapshot(snap))
         {
             self.clients.remove(&client_id);
         }
@@ -204,14 +332,10 @@ impl SessionState {
             if !conn.attached {
                 continue;
             }
-            if conn
-                .tx
-                .send(ServerMessage::CopyToClipboard {
-                    target: target.clone(),
-                    data: data.clone(),
-                })
-                .is_err()
-            {
+            if !conn.tx.send(ServerMessage::CopyToClipboard {
+                target: target.clone(),
+                data: data.clone(),
+            }) {
                 dead.push(client_id);
             }
         }
@@ -254,7 +378,7 @@ impl SessionState {
         )?;
         self.windows.push(window);
         self.focus_in_space(target_space, Some(id));
-        self.dirty = true;
+        self.mark_metadata_dirty();
         Ok(())
     }
 
@@ -279,7 +403,7 @@ impl SessionState {
             && win.has_alert
         {
             win.has_alert = false;
-            self.dirty = true;
+            self.mark_metadata_dirty();
         }
     }
 
@@ -299,7 +423,7 @@ impl SessionState {
         if self.active_space != space_id {
             self.switch_space(space_id);
         }
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     pub(crate) fn focus_in_space(&mut self, space: SpaceId, id: Option<WindowId>) {
@@ -365,7 +489,7 @@ impl SessionState {
 
     fn after_removal(&mut self, space: SpaceId) {
         self.repair_focus(space);
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     // -- spaces -------------------------------------------------------------
@@ -394,7 +518,7 @@ impl SessionState {
             focused_window: None,
         });
         self.switch_space(id);
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     pub(crate) fn rename_space(&mut self, id: SpaceId, name: &str) {
@@ -404,7 +528,7 @@ impl SessionState {
         }
         if let Some(space) = self.space_mut(id) {
             space.name = name;
-            self.dirty = true;
+            self.mark_metadata_dirty();
         }
     }
 
@@ -431,7 +555,7 @@ impl SessionState {
             let next_id = self.spaces[next].id;
             self.switch_space(next_id);
         }
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     pub(crate) fn move_window_to_space(&mut self, id: WindowId, space: SpaceId) {
@@ -449,7 +573,7 @@ impl SessionState {
         win.minimized = false;
         self.repair_focus(source);
         self.repair_focus(space);
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     pub(crate) fn fit_windows_to_desktop(&mut self, space_filter: Option<SpaceId>) {
@@ -462,7 +586,13 @@ impl SessionState {
             {
                 continue;
             }
-            let target = if win.maximized { max_rect } else { win.rect };
+            let target = if win.maximized {
+                max_rect
+            } else if let Some(slot) = win.snap {
+                slot.rect(dcols, drows)
+            } else {
+                win.rect
+            };
             win.resize_pty(target, dcols, drows);
         }
     }
@@ -477,7 +607,7 @@ impl SessionState {
         self.repair_focus(id);
         self.clear_active_focused_alert();
         self.needs_full_broadcast = true;
-        self.dirty = true;
+        self.mark_metadata_dirty();
     }
 
     /// Handles PTY reader EOF for a window without blindly dropping non-zero failures.
@@ -490,7 +620,7 @@ impl SessionState {
             win.pty_closed_at = Some(Instant::now());
         }
         if newly_exited {
-            self.dirty = true;
+            self.mark_metadata_dirty();
         }
     }
 
@@ -517,6 +647,7 @@ impl SessionState {
         for win in &mut self.windows {
             if win.check_child_exit() {
                 self.dirty = true;
+                self.metadata_dirty = true;
             }
             let is_active_focused = active_focused == Some(win.id);
             #[cfg(windows)]
@@ -534,6 +665,7 @@ impl SessionState {
             };
             if busy_changed {
                 self.dirty = true;
+                self.metadata_dirty = true;
             }
 
             if win.exited {

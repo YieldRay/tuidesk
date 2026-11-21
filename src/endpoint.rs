@@ -94,12 +94,24 @@ impl SessionEndpoint {
         FileLock::acquire(&self.lock_path, timeout)
     }
 
+    pub fn daemon_lock_path(&self) -> PathBuf {
+        self.lock_path
+            .with_file_name(format!("{}.daemon.lock", self.encoded_name))
+    }
+
     /// Tries to acquire an exclusive per-daemon instance lock without blocking.
     pub fn try_acquire_instance_lock(&self) -> Result<Option<FileLock>> {
-        let daemon_lock_path = self
-            .lock_path
-            .with_file_name(format!("{}.daemon.lock", self.encoded_name));
-        FileLock::try_acquire(&daemon_lock_path)
+        FileLock::try_acquire(&self.daemon_lock_path())
+    }
+
+    /// Reads the PID recorded in the daemon instance lock file, if present and valid.
+    pub fn read_daemon_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(self.daemon_lock_path())
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0)
     }
 
     /// Removes the socket file on Unix **only** if no live listener accepts connections on it.
@@ -208,12 +220,13 @@ fn apply_socket_permissions(socket_path: &str) {
 pub fn bind_session_listener(
     endpoint: &SessionEndpoint,
 ) -> Result<(interprocess::local_socket::Listener, FileLock, Option<u64>)> {
-    let Some(instance_lock) = endpoint.try_acquire_instance_lock()? else {
+    let Some(mut instance_lock) = endpoint.try_acquire_instance_lock()? else {
         anyhow::bail!(
             "session '{}' daemon is already running",
             endpoint.session_name
         );
     };
+    let _ = instance_lock.write_pid();
 
     endpoint.cleanup_dead_socket()?;
 

@@ -1,7 +1,9 @@
 //! Keyboard, paste, and menu-action dispatch routed by the active modal state.
 
 use crate::client::app::{ClientApp, neighbouring_space};
-use crate::client::geometry::{cascade_rects, tile_grid_rects, tile_half_rect};
+use crate::client::geometry::{
+    cascade_rects, ordered_window_ids, tile_grid_rects, tile_master_stack_rects,
+};
 use crate::client::model::{ConfirmDialog, KeyRoute, MenuAction};
 use crate::client::runtime::{
     MessageSink, apply_confirm_target, request_close_space, request_close_window,
@@ -236,7 +238,14 @@ fn handle_desktop_key(
 fn handle_window_key(app: &mut ClientApp, key: KeyEvent, sink: &impl MessageSink) -> Result<()> {
     app.selection = None;
     // A focused window owns the keyboard: every key is encoded for its terminal.
+    // If the shell has already exited, pressing Enter/Esc/q dismisses it immediately.
     if let Some(win) = app.focused_window() {
+        if win.exited {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
+                sink.send(&ClientMessage::CloseWindow { id: win.id })?;
+            }
+            return Ok(());
+        }
         let bytes = encode_key_event(key, &win.modes);
         if !bytes.is_empty() {
             sink.send(&ClientMessage::PtyInput {
@@ -312,34 +321,24 @@ pub(crate) fn dispatch_menu_action(
                 desktop_rows: area.height,
             })?
         }
-        MenuAction::TileWindow(id, side) => {
-            let rect = tile_half_rect(side, area.width, area.height);
+        MenuAction::TileWindow(id, slot) => {
+            let rect = slot.rect(area.width, area.height);
             app.set_local_rect(id, rect);
-            if app.window(id).is_some_and(|w| w.minimized) {
-                sink.send(&ClientMessage::SetMinimized {
-                    id,
-                    minimized: false,
-                })?;
-            } else if app.snapshot.focused_window() != Some(id) {
-                sink.send(&ClientMessage::FocusWindow { id })?;
-            }
-            sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
+            sink.send(&ClientMessage::SnapWindow {
+                id,
+                slot,
+                desktop_cols: area.width,
+                desktop_rows: area.height,
+            })?;
+        }
+        MenuAction::TileMasterStack => {
+            apply_window_layout(app, area, sink, true, tile_master_stack_rects)?;
         }
         MenuAction::TileGrid => {
-            let ids: Vec<_> = app.visible_space_windows().iter().map(|w| w.id).collect();
-            let rects = tile_grid_rects(ids.len(), area.width, area.height);
-            for (id, rect) in ids.into_iter().zip(rects) {
-                app.set_local_rect(id, rect);
-                sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
-            }
+            apply_window_layout(app, area, sink, false, tile_grid_rects)?;
         }
         MenuAction::CascadeWindows => {
-            let ids: Vec<_> = app.visible_space_windows().iter().map(|w| w.id).collect();
-            let rects = cascade_rects(ids.len(), area.width, area.height);
-            for (id, rect) in ids.into_iter().zip(rects) {
-                app.set_local_rect(id, rect);
-                sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
-            }
+            apply_window_layout(app, area, sink, false, cascade_rects)?;
         }
         MenuAction::CloseWindow(id) => request_close_window(app, id, area, sink)?,
         MenuAction::HideAllWindows => sink.send(&ClientMessage::HideAllWindows)?,
@@ -379,6 +378,34 @@ pub(crate) fn dispatch_menu_action(
                 app.open_quit_dialog(area);
             }
         }
+    }
+    Ok(())
+}
+
+/// Synchronizes the daemon's desktop size with the live client viewport, then applies a computed
+/// window layout across all visible windows on the active space.
+fn apply_window_layout(
+    app: &mut ClientApp,
+    area: Rect,
+    sink: &impl MessageSink,
+    promote_focused: bool,
+    compute_rects: fn(usize, u16, u16) -> Vec<crate::protocol::RectDto>,
+) -> Result<()> {
+    if area.width > 0
+        && area.height > 0
+        && (app.snapshot.desktop_cols != area.width || app.snapshot.desktop_rows != area.height)
+    {
+        sink.send(&ClientMessage::DesktopResize {
+            desktop_cols: area.width,
+            desktop_rows: area.height,
+        })?;
+    }
+    let visible = app.visible_space_windows();
+    let ids = ordered_window_ids(&visible, app.snapshot.focused_window(), promote_focused);
+    let rects = compute_rects(ids.len(), area.width, area.height);
+    for (id, rect) in ids.into_iter().zip(rects) {
+        app.set_local_rect(id, rect);
+        sink.send(&ClientMessage::MoveResizeWindow { id, rect })?;
     }
     Ok(())
 }

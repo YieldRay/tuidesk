@@ -2,8 +2,8 @@
 
 use crate::daemon::shell::build_shell_command;
 use crate::protocol::{
-    CellColor, CellSnapshot, CursorStyle, MouseEncoding, MouseMode, RectDto, ShellInfo, SpaceId,
-    TerminalModes, WindowId, WindowSnapshot,
+    CellColor, CellSnapshot, CursorStyle, MouseEncoding, MouseMode, RectDto, ShellInfo, SnapSlot,
+    SpaceId, TerminalModes, WindowId, WindowSnapshot,
 };
 use anyhow::Result;
 use portable_pty::{Child, MasterPty, PtySize, native_pty_system};
@@ -28,6 +28,7 @@ pub(crate) struct VtCallbacks {
     pub(crate) pending_responses: Vec<Vec<u8>>,
     pub(crate) pending_clipboard: Vec<(String, String)>,
     pub(crate) bell_rung: bool,
+    pub(crate) sync_update_active: bool,
 }
 
 impl vt100::Callbacks for VtCallbacks {
@@ -67,7 +68,13 @@ impl vt100::Callbacks for VtCallbacks {
         params: &[&[u16]],
         c: char,
     ) {
-        if c == 'n' && i1.is_none() {
+        if i1 == Some(b'?') && (c == 'h' || c == 'l') {
+            for param in params {
+                if param.first().copied() == Some(2026) {
+                    self.sync_update_active = c == 'h';
+                }
+            }
+        } else if c == 'n' && i1.is_none() {
             let code = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
             if code == 5 {
                 self.pending_responses.push(b"\x1b[0n".to_vec());
@@ -88,6 +95,7 @@ pub(crate) struct ManagedWindow {
     pub(crate) title: String,
     pub(crate) rect: RectDto,
     pub(crate) restore_rect: Option<RectDto>,
+    pub(crate) snap: Option<SnapSlot>,
     pub(crate) minimized: bool,
     pub(crate) maximized: bool,
     pub(crate) z_order: u64,
@@ -102,6 +110,7 @@ pub(crate) struct ManagedWindow {
     input_tx: SyncSender<Vec<u8>>,
     pub(crate) child: Box<dyn Child + Send + Sync>,
     last_screen_hash: Option<u64>,
+    last_modes: Option<TerminalModes>,
 }
 
 impl ManagedWindow {
@@ -140,6 +149,7 @@ impl ManagedWindow {
             pending_responses: Vec::new(),
             pending_clipboard: Vec::new(),
             bell_rung: false,
+            sync_update_active: false,
         };
         let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
         let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
@@ -152,6 +162,7 @@ impl ManagedWindow {
             title,
             rect,
             restore_rect: None,
+            snap: None,
             minimized: false,
             maximized: false,
             z_order,
@@ -166,16 +177,21 @@ impl ManagedWindow {
             input_tx,
             child,
             last_screen_hash: None,
+            last_modes: None,
         })
     }
 
     /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), and
-    /// returns `(bell_rung, osc52_clipboard_payloads)` emitted during this chunk.
-    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> (bool, Vec<(String, String)>) {
+    /// returns `(bell_rung, title_changed, osc52_clipboard_payloads)` emitted during this chunk.
+    pub(crate) fn process_output(&mut self, bytes: &[u8]) -> (bool, bool, Vec<(String, String)>) {
         self.parser.process(bytes);
         let cb = self.parser.callbacks_mut();
-        if let Some(new_title) = cb.title.take() {
+        let mut title_changed = false;
+        if let Some(new_title) = cb.title.take()
+            && self.title != new_title
+        {
             self.title = new_title;
+            title_changed = true;
         }
         let bell_rung = std::mem::take(&mut cb.bell_rung);
         let clipboard = std::mem::take(&mut cb.pending_clipboard);
@@ -183,7 +199,11 @@ impl ManagedWindow {
         for resp in responses {
             let _ = self.enqueue_input(&resp);
         }
-        (bell_rung, clipboard)
+        (bell_rung, title_changed, clipboard)
+    }
+
+    pub(crate) fn sync_update_active(&self) -> bool {
+        self.parser.callbacks().sync_update_active
     }
 
     /// Applies the newly probed foreground-job state, raising an alert when an unfocused window
@@ -254,44 +274,17 @@ impl ManagedWindow {
         true
     }
 
-    /// Builds a snapshot. `force_cells` includes the terminal grid even when the
-    /// screen is unchanged since the previous broadcast, which new clients need.
-    pub(crate) fn snapshot(&mut self, force_cells: bool, include_cells: bool) -> WindowSnapshot {
+    /// Builds a snapshot and returns `(snapshot, visual_changed)`. `force_cells` includes the
+    /// terminal grid even when the screen is unchanged since the previous broadcast.
+    pub(crate) fn snapshot(
+        &mut self,
+        force_cells: bool,
+        include_cells: bool,
+    ) -> (WindowSnapshot, bool) {
         let screen = self.parser.screen();
         let (rows_nz, cols_nz) = screen.size();
         let rows = rows_nz.get();
         let cols = cols_nz.get();
-        let mut cells = Vec::with_capacity(rows as usize * cols as usize);
-
-        for r in 0..rows {
-            for c in 0..cols {
-                if let Some(cell) = screen.cell(r, c) {
-                    cells.push(CellSnapshot {
-                        text: cell.contents().to_string(),
-                        fg: map_vt_color(cell.fgcolor()),
-                        bg: map_vt_color(cell.bgcolor()),
-                        bold: cell.bold(),
-                        dim: cell.dim(),
-                        italic: cell.italic(),
-                        underline: cell.underline(),
-                        inverse: cell.inverse(),
-                        wide_continuation: cell.is_wide_continuation(),
-                    });
-                } else {
-                    cells.push(CellSnapshot {
-                        text: String::new(),
-                        fg: CellColor::Default,
-                        bg: CellColor::Default,
-                        bold: false,
-                        dim: false,
-                        italic: false,
-                        underline: false,
-                        inverse: false,
-                        wide_continuation: false,
-                    });
-                }
-            }
-        }
 
         let (cursor_row, cursor_col) = screen.cursor_position();
         let modes = TerminalModes {
@@ -326,39 +319,46 @@ impl ManagedWindow {
             scrollback_len: screen.scrollback_len(),
         };
 
-        let cells = if include_cells {
-            let hash = hash_cells(rows, cols, &cells);
+        let modes_changed = include_cells && self.last_modes.as_ref() != Some(&modes);
+        self.last_modes = Some(modes.clone());
+
+        let (cells, screen_changed) = if include_cells {
+            let hash = hash_screen(rows, cols, screen);
             let changed = self.last_screen_hash != Some(hash);
             self.last_screen_hash = Some(hash);
             if force_cells || changed {
-                cells
+                (extract_screen_cells(rows, cols, screen), changed)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             }
         } else {
             // Reset so the next activation always produces a complete grid.
             self.last_screen_hash = None;
-            Vec::new()
+            (Vec::new(), false)
         };
 
-        WindowSnapshot {
-            id: self.id,
-            space: self.space,
-            title: self.title.clone(),
-            rect: self.rect,
-            restore_rect: self.restore_rect,
-            minimized: self.minimized,
-            maximized: self.maximized,
-            z_order: self.z_order,
-            exited: self.exited,
-            exit_code: self.exit_code,
-            busy: self.busy,
-            has_alert: self.has_alert,
-            rows,
-            cols,
-            cells,
-            modes,
-        }
+        (
+            WindowSnapshot {
+                id: self.id,
+                space: self.space,
+                title: self.title.clone(),
+                rect: self.rect,
+                restore_rect: self.restore_rect,
+                snap: self.snap,
+                minimized: self.minimized,
+                maximized: self.maximized,
+                z_order: self.z_order,
+                exited: self.exited,
+                exit_code: self.exit_code,
+                busy: self.busy,
+                has_alert: self.has_alert,
+                rows,
+                cols,
+                cells,
+                modes,
+            },
+            screen_changed || modes_changed,
+        )
     }
 
     pub(crate) fn resize_pty(&mut self, rect: RectDto, desktop_cols: u16, desktop_rows: u16) {
@@ -465,35 +465,142 @@ fn spawn_pty_reader(
     });
 }
 
+#[inline]
+fn hash_mix(value: u64, hash: &mut u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+#[inline]
+fn color_hash_key(color: CellColor) -> u64 {
+    match color {
+        CellColor::Default => 0u64,
+        CellColor::Indexed(i) => (1 << 40) | u64::from(i),
+        CellColor::Rgb(r, g, b) => {
+            (2 << 40) | (u64::from(r) << 16) | (u64::from(g) << 8) | u64::from(b)
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn hash_cell_fields(
+    hash: &mut u64,
+    text: &str,
+    fg: CellColor,
+    bg: CellColor,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+    wide_continuation: bool,
+) {
+    hash_mix(text.len() as u64, hash);
+    for &byte in text.as_bytes() {
+        hash_mix(u64::from(byte), hash);
+    }
+    hash_mix(color_hash_key(fg), hash);
+    hash_mix(color_hash_key(bg), hash);
+    let attrs = u64::from(bold)
+        | u64::from(dim) << 1
+        | u64::from(italic) << 2
+        | u64::from(underline) << 3
+        | u64::from(inverse) << 4
+        | u64::from(wide_continuation) << 5;
+    hash_mix(attrs, hash);
+}
+
+fn hash_screen(rows: u16, cols: u16, screen: &vt100::Screen) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_mix(u64::from(rows), &mut hash);
+    hash_mix(u64::from(cols), &mut hash);
+    for r in 0..rows {
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c) {
+                hash_cell_fields(
+                    &mut hash,
+                    cell.contents(),
+                    map_vt_color(cell.fgcolor()),
+                    map_vt_color(cell.bgcolor()),
+                    cell.bold(),
+                    cell.dim(),
+                    cell.italic(),
+                    cell.underline(),
+                    cell.inverse(),
+                    cell.is_wide_continuation(),
+                );
+            } else {
+                hash_cell_fields(
+                    &mut hash,
+                    "",
+                    CellColor::Default,
+                    CellColor::Default,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+    hash
+}
+
+fn extract_screen_cells(rows: u16, cols: u16, screen: &vt100::Screen) -> Vec<CellSnapshot> {
+    let mut cells = Vec::with_capacity(rows as usize * cols as usize);
+    for r in 0..rows {
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c) {
+                cells.push(CellSnapshot {
+                    text: cell.contents().to_string(),
+                    fg: map_vt_color(cell.fgcolor()),
+                    bg: map_vt_color(cell.bgcolor()),
+                    bold: cell.bold(),
+                    dim: cell.dim(),
+                    italic: cell.italic(),
+                    underline: cell.underline(),
+                    inverse: cell.inverse(),
+                    wide_continuation: cell.is_wide_continuation(),
+                });
+            } else {
+                cells.push(CellSnapshot {
+                    text: String::new(),
+                    fg: CellColor::Default,
+                    bg: CellColor::Default,
+                    bold: false,
+                    dim: false,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                    wide_continuation: false,
+                });
+            }
+        }
+    }
+    cells
+}
+
+#[cfg(test)]
 pub(crate) fn hash_cells(rows: u16, cols: u16, cells: &[CellSnapshot]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |value: u64, hash: &mut u64| {
-        *hash ^= value;
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(u64::from(rows), &mut hash);
-    mix(u64::from(cols), &mut hash);
+    hash_mix(u64::from(rows), &mut hash);
+    hash_mix(u64::from(cols), &mut hash);
     for cell in cells {
-        mix(cell.text.len() as u64, &mut hash);
-        for byte in cell.text.as_bytes() {
-            mix(u64::from(*byte), &mut hash);
-        }
-        let color_key = |color: CellColor| match color {
-            CellColor::Default => 0u64,
-            CellColor::Indexed(i) => 1 << 40 | u64::from(i),
-            CellColor::Rgb(r, g, b) => {
-                2 << 40 | u64::from(r) << 16 | u64::from(g) << 8 | u64::from(b)
-            }
-        };
-        mix(color_key(cell.fg), &mut hash);
-        mix(color_key(cell.bg), &mut hash);
-        let attrs = u64::from(cell.bold)
-            | u64::from(cell.dim) << 1
-            | u64::from(cell.italic) << 2
-            | u64::from(cell.underline) << 3
-            | u64::from(cell.inverse) << 4
-            | u64::from(cell.wide_continuation) << 5;
-        mix(attrs, &mut hash);
+        hash_cell_fields(
+            &mut hash,
+            &cell.text,
+            cell.fg,
+            cell.bg,
+            cell.bold,
+            cell.dim,
+            cell.italic,
+            cell.underline,
+            cell.inverse,
+            cell.wide_continuation,
+        );
     }
     hash
 }

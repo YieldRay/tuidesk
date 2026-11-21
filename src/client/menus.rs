@@ -3,16 +3,16 @@
 use crate::client::app::ClientApp;
 use crate::client::dock::has_duplicate_titles;
 use crate::client::model::{
-    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt, TileSide,
+    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt,
 };
 use crate::client::text::truncate_display_width;
-use crate::protocol::{DOCK_HEIGHT, SpaceId, SpaceSnapshot, WindowId};
+use crate::protocol::{DOCK_HEIGHT, SnapSlot, SpaceId, SpaceSnapshot, WindowId};
 use ratatui::layout::Rect;
 
 impl ClientApp {
     pub(crate) fn session_menu_items(&self) -> Vec<MenuItem> {
         let shells = &self.snapshot.available_shells;
-        let mut items = vec![MenuItem::header("New Window")];
+        let mut items = vec![MenuItem::header("New window")];
         for (idx, shell) in shells.iter().enumerate() {
             let label = if idx == 0 {
                 format!("  {} (default)", shell.name)
@@ -52,25 +52,17 @@ impl ClientApp {
         let mut window_items = Vec::new();
         if visible_count >= 2 {
             window_items.push(MenuItem::action(
-                "  Tile windows (grid)",
-                MenuAction::TileGrid,
+                "  Tile master + stack",
+                MenuAction::TileMasterStack,
             ));
-            window_items.push(MenuItem::action(
-                "  Cascade windows",
-                MenuAction::CascadeWindows,
-            ));
+            window_items.push(MenuItem::action("  Tile grid", MenuAction::TileGrid));
+            window_items.push(MenuItem::action("  Cascade", MenuAction::CascadeWindows));
         }
         if hidden_count > 0 {
-            window_items.push(MenuItem::action(
-                "  Show all windows",
-                MenuAction::ShowAllWindows,
-            ));
+            window_items.push(MenuItem::action("  Show all", MenuAction::ShowAllWindows));
         }
         if visible_count > 0 {
-            window_items.push(MenuItem::action(
-                "  Hide all windows",
-                MenuAction::HideAllWindows,
-            ));
+            window_items.push(MenuItem::action("  Hide all", MenuAction::HideAllWindows));
         }
         if has_focused {
             window_items.push(MenuItem::action(
@@ -121,11 +113,22 @@ impl ClientApp {
         });
     }
 
+    fn open_dock_menu(
+        &mut self,
+        kind: MenuKind,
+        items: Vec<MenuItem>,
+        anchor_x: u16,
+        min_width: u16,
+        area: Rect,
+    ) {
+        let height = MenuState::content_height(&items);
+        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
+        self.open_menu(kind, items, anchor, min_width, area);
+    }
+
     pub(crate) fn open_main_menu(&mut self, area: Rect) {
         let items = self.session_menu_items();
-        let height = MenuState::content_height(&items);
-        let anchor = (1, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(MenuKind::Main, items, anchor, 26, area);
+        self.open_dock_menu(MenuKind::Main, items, 1, 26, area);
     }
 
     pub(crate) fn open_desktop_menu(&mut self, area: Rect, at: (u16, u16)) {
@@ -165,9 +168,7 @@ impl ClientApp {
             items.push(MenuItem::action(label, MenuAction::CloseSpace(id)).danger());
         }
 
-        let height = MenuState::content_height(&items);
-        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(MenuKind::SpaceChip(id), items, anchor, 26, area);
+        self.open_dock_menu(MenuKind::SpaceChip(id), items, anchor_x, 26, area);
     }
 
     pub(crate) fn open_rename_prompt(&mut self, id: SpaceId) {
@@ -210,9 +211,7 @@ impl ClientApp {
             items.push(MenuItem::action(label, MenuAction::SwitchSpace(space.id)));
         }
 
-        let height = MenuState::content_height(&items);
-        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(MenuKind::SpaceOverflow, items, anchor, 22, area);
+        self.open_dock_menu(MenuKind::SpaceOverflow, items, anchor_x, 22, area);
     }
 
     pub(crate) fn open_window_overflow_menu(&mut self, area: Rect, anchor_x: u16) {
@@ -251,9 +250,7 @@ impl ClientApp {
             items.push(MenuItem::action(label, action));
         }
 
-        let height = MenuState::content_height(&items);
-        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(MenuKind::WindowOverflow, items, anchor, 24, area);
+        self.open_dock_menu(MenuKind::WindowOverflow, items, anchor_x, 24, area);
     }
 
     fn window_context_items(&self, id: WindowId, include_header: bool) -> Option<Vec<MenuItem>> {
@@ -293,11 +290,19 @@ impl ClientApp {
         }
         items.push(MenuItem::action(
             format!("{indent}Tile left"),
-            MenuAction::TileWindow(id, TileSide::Left),
+            MenuAction::TileWindow(id, SnapSlot::Left),
         ));
         items.push(MenuItem::action(
             format!("{indent}Tile right"),
-            MenuAction::TileWindow(id, TileSide::Right),
+            MenuAction::TileWindow(id, SnapSlot::Right),
+        ));
+        items.push(MenuItem::action(
+            format!("{indent}Tile top"),
+            MenuAction::TileWindow(id, SnapSlot::Top),
+        ));
+        items.push(MenuItem::action(
+            format!("{indent}Tile bottom"),
+            MenuAction::TileWindow(id, SnapSlot::Bottom),
         ));
         let other_spaces: Vec<&SpaceSnapshot> = self
             .snapshot
@@ -342,9 +347,7 @@ impl ClientApp {
         let Some(items) = self.window_context_items(id, true) else {
             return;
         };
-        let height = MenuState::content_height(&items);
-        let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(MenuKind::WindowPill(id), items, anchor, 24, area);
+        self.open_dock_menu(MenuKind::WindowPill(id), items, anchor_x, 24, area);
     }
 
     /// Opens the window menu at the click point, one row lower so it hangs just

@@ -47,29 +47,39 @@ impl RectDto {
         }
     }
 
-    /// Default floating window `(width, height)` for a desktop (roughly 2/3 of the usable area).
+    /// Default floating window `(width, height)` for a desktop: aims for at least an 80×24 inner
+    /// terminal (82×26 with borders) when the host desktop has room, scaling with larger terminals.
     pub fn default_restore_size(desktop_cols: u16, desktop_rows: u16) -> (u16, u16) {
         let usable_rows = desktop_rows
             .saturating_sub(DOCK_HEIGHT)
             .max(MIN_WINDOW_HEIGHT);
-        let width = (desktop_cols * 2 / 3).max(MIN_WINDOW_WIDTH);
-        let height = (usable_rows * 2 / 3).max(MIN_WINDOW_HEIGHT);
+        let max_w = desktop_cols.max(MIN_WINDOW_WIDTH);
+        let max_h = usable_rows.max(MIN_WINDOW_HEIGHT);
+        let target_w = ((desktop_cols as u32 * 2) / 3) as u16;
+        let width = target_w
+            .max(82.min(desktop_cols.saturating_sub(4)))
+            .clamp(MIN_WINDOW_WIDTH, max_w);
+        let target_h = ((usable_rows as u32 * 2) / 3) as u16;
+        let height = target_h
+            .max(26.min(usable_rows.saturating_sub(2)))
+            .clamp(MIN_WINDOW_HEIGHT, max_h);
         (width, height)
     }
 
     /// Stepped floating window rectangle used for newly spawned and cascaded windows.
+    /// Aims for at least an 80×24 inner terminal (82×26 with borders) whenever the desktop fits it.
     pub fn cascade_step(step: u16, desktop_cols: u16, desktop_rows: u16) -> Self {
         let usable_rows = desktop_rows
             .saturating_sub(DOCK_HEIGHT)
             .max(MIN_WINDOW_HEIGHT);
-        let width = ((desktop_cols as u32 * 64) / 100).clamp(
-            MIN_WINDOW_WIDTH as u32,
-            desktop_cols.max(MIN_WINDOW_WIDTH) as u32,
-        ) as u16;
-        let height = ((usable_rows as u32 * 72) / 100).clamp(
-            MIN_WINDOW_HEIGHT as u32,
-            usable_rows.max(MIN_WINDOW_HEIGHT) as u32,
-        ) as u16;
+        let max_w = desktop_cols.max(MIN_WINDOW_WIDTH);
+        let max_h = usable_rows.max(MIN_WINDOW_HEIGHT);
+        let width = (((desktop_cols as u32 * 64) / 100) as u16)
+            .max(82.min(desktop_cols.saturating_sub(4)))
+            .clamp(MIN_WINDOW_WIDTH, max_w);
+        let height = (((usable_rows as u32 * 72) / 100) as u16)
+            .max(26.min(usable_rows.saturating_sub(2)))
+            .clamp(MIN_WINDOW_HEIGHT, max_h);
         let x = (2 + step * 3).min(desktop_cols.saturating_sub(width));
         let y = (1 + step * 2).min(usable_rows.saturating_sub(height));
         Self {
@@ -79,6 +89,86 @@ impl RectDto {
             height,
         }
         .clamp_to_desktop(desktop_cols, desktop_rows)
+    }
+}
+
+/// Edge/quarter snap slot remembered by the daemon so snapped windows stay flush on resize
+/// and restore their pre-snap floating size when dragged away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SnapSlot {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl SnapSlot {
+    /// Computes the desktop rectangle occupying this snap zone above the dock.
+    pub fn rect(self, desktop_cols: u16, desktop_rows: u16) -> RectDto {
+        let usable_rows = desktop_rows
+            .saturating_sub(DOCK_HEIGHT)
+            .max(MIN_WINDOW_HEIGHT);
+        let cols = desktop_cols.max(MIN_WINDOW_WIDTH);
+        let left_w = cols / 2;
+        let right_w = cols.saturating_sub(left_w);
+        let top_h = usable_rows / 2;
+        let bottom_h = usable_rows.saturating_sub(top_h);
+
+        let raw = match self {
+            Self::Left => RectDto {
+                x: 0,
+                y: 0,
+                width: left_w,
+                height: usable_rows,
+            },
+            Self::Right => RectDto {
+                x: left_w,
+                y: 0,
+                width: right_w,
+                height: usable_rows,
+            },
+            Self::Top => RectDto {
+                x: 0,
+                y: 0,
+                width: cols,
+                height: top_h,
+            },
+            Self::Bottom => RectDto {
+                x: 0,
+                y: top_h,
+                width: cols,
+                height: bottom_h,
+            },
+            Self::TopLeft => RectDto {
+                x: 0,
+                y: 0,
+                width: left_w,
+                height: top_h,
+            },
+            Self::TopRight => RectDto {
+                x: left_w,
+                y: 0,
+                width: right_w,
+                height: top_h,
+            },
+            Self::BottomLeft => RectDto {
+                x: 0,
+                y: top_h,
+                width: left_w,
+                height: bottom_h,
+            },
+            Self::BottomRight => RectDto {
+                x: left_w,
+                y: top_h,
+                width: right_w,
+                height: bottom_h,
+            },
+        };
+        raw.clamp_to_desktop(desktop_cols, desktop_rows)
     }
 }
 
@@ -136,7 +226,7 @@ pub enum CursorStyle {
     SteadyBar,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalModes {
     pub cursor_row: u16,
     pub cursor_col: u16,
@@ -152,7 +242,7 @@ pub struct TerminalModes {
 }
 
 /// A virtual desktop. Windows, stacking, and focus are scoped to a space.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceSnapshot {
     pub id: SpaceId,
     pub name: String,
@@ -169,6 +259,7 @@ pub struct WindowSnapshot {
     pub title: String,
     pub rect: RectDto,
     pub restore_rect: Option<RectDto>,
+    pub snap: Option<SnapSlot>,
     pub minimized: bool,
     pub maximized: bool,
     pub z_order: u64,
@@ -180,6 +271,9 @@ pub struct WindowSnapshot {
     pub has_alert: bool,
     pub rows: u16,
     pub cols: u16,
+    /// Run-length encoded on the wire via `postcard` so blank screens and uniform color stretches
+    /// stay tiny without hand-rolled binary framing.
+    #[serde(with = "rle_cells")]
     pub cells: Vec<CellSnapshot>,
     pub modes: TerminalModes,
 }
@@ -237,6 +331,14 @@ pub enum ClientMessage {
         id: WindowId,
         rect: RectDto,
     },
+    /// Snaps a window to a half/quarter slot, preserving its pre-snap floating rect so it
+    /// reflows on terminal resize and restores its original size when dragged away.
+    SnapWindow {
+        id: WindowId,
+        slot: SnapSlot,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    },
     SetMinimized {
         id: WindowId,
         minimized: bool,
@@ -292,9 +394,11 @@ pub enum ServerMessage {
     ShuttingDown,
 }
 
+const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
     let payload =
-        serde_json::to_vec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        postcard::to_stdvec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     let len: u32 = payload
         .len()
         .try_into()
@@ -313,7 +417,7 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
         Err(err) => return Err(err),
     }
     let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 64 * 1024 * 1024 {
+    if len > MAX_IPC_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "IPC frame exceeds 64 MiB limit",
@@ -321,7 +425,163 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
-    let msg = serde_json::from_slice(&payload)
+    let msg = postcard::from_bytes(&payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     Ok(Some(msg))
+}
+
+mod rle_cells {
+    use super::CellSnapshot;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const MAX_CELLS: usize = 1_000_000;
+
+    pub fn serialize<S: Serializer>(cells: &[CellSnapshot], ser: S) -> Result<S::Ok, S::Error> {
+        let mut runs: Vec<(u16, &CellSnapshot)> = Vec::new();
+        let mut i = 0;
+        while i < cells.len() {
+            let cell = &cells[i];
+            let mut count = 1u16;
+            while i + usize::from(count) < cells.len()
+                && count < u16::MAX
+                && cells[i + usize::from(count)] == *cell
+            {
+                count += 1;
+            }
+            runs.push((count, cell));
+            i += usize::from(count);
+        }
+        runs.serialize(ser)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<CellSnapshot>, D::Error> {
+        let runs: Vec<(u16, CellSnapshot)> = Vec::deserialize(de)?;
+        let total = runs
+            .iter()
+            .try_fold(0usize, |acc, (count, _)| {
+                acc.checked_add(usize::from(*count))
+            })
+            .ok_or_else(|| serde::de::Error::custom("cell grid count overflow"))?;
+        if total > MAX_CELLS {
+            return Err(serde::de::Error::custom("cell grid exceeds maximum size"));
+        }
+        let mut cells = Vec::with_capacity(total);
+        for (count, cell) in runs {
+            if count == 0 {
+                return Err(serde::de::Error::custom("zero-length cell RLE run"));
+            }
+            for _ in 1..count {
+                cells.push(cell.clone());
+            }
+            cells.push(cell);
+        }
+        Ok(cells)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn postcard_frame_roundtrips_rgb_halfblock_grid_compactly() {
+        let rows = 40u16;
+        let cols = 120u16;
+        let mut cells = Vec::with_capacity(rows as usize * cols as usize);
+        for r in 0..rows {
+            for c in 0..cols {
+                let is_sky = r < 20;
+                cells.push(CellSnapshot {
+                    text: if is_sky { "▀".into() } else { " ".into() },
+                    fg: if is_sky {
+                        CellColor::Rgb(120, 180, 220)
+                    } else {
+                        CellColor::Indexed((c % 16) as u8)
+                    },
+                    bg: if is_sky {
+                        CellColor::Rgb(90, 140, 190)
+                    } else {
+                        CellColor::Default
+                    },
+                    bold: r == 0,
+                    dim: false,
+                    italic: false,
+                    underline: c == 0,
+                    inverse: false,
+                    wide_continuation: false,
+                });
+            }
+        }
+        let msg = ServerMessage::Snapshot(SessionSnapshot {
+            session_name: "default".into(),
+            desktop_cols: 122,
+            desktop_rows: 43,
+            active_space: 1,
+            spaces: vec![SpaceSnapshot {
+                id: 1,
+                name: "1".into(),
+                focused_window: Some(1),
+                window_count: 1,
+                busy_count: 1,
+                alert_count: 0,
+            }],
+            available_shells: Vec::new(),
+            windows: vec![WindowSnapshot {
+                id: 1,
+                space: 1,
+                title: "minecraft".into(),
+                rect: RectDto {
+                    x: 0,
+                    y: 0,
+                    width: 122,
+                    height: 42,
+                },
+                restore_rect: None,
+                snap: None,
+                minimized: false,
+                maximized: false,
+                z_order: 1,
+                exited: false,
+                exit_code: None,
+                busy: true,
+                has_alert: false,
+                rows,
+                cols,
+                cells: cells.clone(),
+                modes: TerminalModes {
+                    cursor_row: 0,
+                    cursor_col: 0,
+                    cursor_style: CursorStyle::Default,
+                    hide_cursor: true,
+                    application_cursor: false,
+                    application_keypad: false,
+                    bracketed_paste: false,
+                    mouse_mode: MouseMode::AnyMotion,
+                    mouse_encoding: MouseEncoding::Sgr,
+                    scrollback: 0,
+                    scrollback_len: 0,
+                },
+            }],
+        });
+
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg).unwrap();
+        // RLE postcard payload stays tiny compared to the ~914 KB JSON representation.
+        assert!(
+            wire.len() < 40_000,
+            "expected compact postcard frame, got {} bytes",
+            wire.len()
+        );
+
+        let mut cursor = Cursor::new(wire);
+        let decoded: ServerMessage = read_frame(&mut cursor).unwrap().unwrap();
+        match decoded {
+            ServerMessage::Snapshot(snap) => {
+                assert_eq!(snap.windows.len(), 1);
+                assert_eq!(snap.windows[0].cells, cells);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+    }
 }

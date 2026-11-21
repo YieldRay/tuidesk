@@ -8,8 +8,8 @@ use crate::client::dock::{
 };
 use crate::client::model::{
     ButtonStyle, ChromeHoverTarget, ConfirmDialog, DockItemAction, HintAction, HintCard, HintRow,
-    MenuRow, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_columns,
-    scrollback_badge_layout,
+    MenuRow, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_cluster_span,
+    button_columns, scrollback_badge_layout,
 };
 use crate::client::mouse::chrome_hover_target;
 use crate::client::text::{display_width, truncate_display_width};
@@ -19,14 +19,17 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-/// Draws a rounded `╭─╮│╰─╯` border over `(x..right, y..bottom)`, resetting cells first
-/// so chrome never inherits attributes from occluded content.
-fn draw_rounded_box(
+/// Draws a rounded box over `(x..right, y..bottom)` with custom horizontal/vertical glyphs,
+/// resetting cells first so chrome never inherits attributes from occluded content.
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_box(
     buf: &mut Buffer,
     x: u16,
     y: u16,
     right: u16,
     bottom: u16,
+    horiz: &str,
+    vert: &str,
     border_style: Style,
     clear_interior: bool,
 ) {
@@ -45,21 +48,21 @@ fn draw_rounded_box(
     for cx in x.saturating_add(1)..right.saturating_sub(1) {
         if let Some(c) = buf.cell_mut((cx, y)) {
             c.reset();
-            c.set_symbol("─").set_style(border_style);
+            c.set_symbol(horiz).set_style(border_style);
         }
         if let Some(c) = buf.cell_mut((cx, bottom.saturating_sub(1))) {
             c.reset();
-            c.set_symbol("─").set_style(border_style);
+            c.set_symbol(horiz).set_style(border_style);
         }
     }
     for cy in y.saturating_add(1)..bottom.saturating_sub(1) {
         if let Some(c) = buf.cell_mut((x, cy)) {
             c.reset();
-            c.set_symbol("│").set_style(border_style);
+            c.set_symbol(vert).set_style(border_style);
         }
         if let Some(c) = buf.cell_mut((right.saturating_sub(1), cy)) {
             c.reset();
-            c.set_symbol("│").set_style(border_style);
+            c.set_symbol(vert).set_style(border_style);
         }
     }
     for (cx, cy, sym) in [
@@ -73,6 +76,28 @@ fn draw_rounded_box(
             c.set_symbol(sym).set_style(border_style);
         }
     }
+}
+
+fn draw_rounded_box(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    right: u16,
+    bottom: u16,
+    border_style: Style,
+    clear_interior: bool,
+) {
+    draw_styled_box(
+        buf,
+        x,
+        y,
+        right,
+        bottom,
+        "─",
+        "│",
+        border_style,
+        clear_interior,
+    );
 }
 
 fn fill_row(buf: &mut Buffer, x_start: u16, x_end: u16, y: u16, symbol: &str, style: Style) {
@@ -127,6 +152,12 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         );
     }
 
+    if let Some(target) = app.active_snap_preview(area) {
+        let (desktop_cols, desktop_rows) = app.effective_desktop_size(area);
+        let preview = target.rect(desktop_cols, desktop_rows);
+        render_snap_preview(buf, area, preview);
+    }
+
     // An empty desktop doubles as a keyboard reference instead of dead space.
     if no_visible_windows
         && app.menu.is_none()
@@ -145,6 +176,18 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     if let Some(prompt) = &app.rename {
         render_rename_prompt(buf, area, prompt);
     }
+}
+
+/// Draws a lightweight dashed accent outline showing where a dragged window will snap on release.
+fn render_snap_preview(buf: &mut Buffer, desktop: Rect, rect: RectDto) {
+    let max_y = desktop.height.saturating_sub(DOCK_HEIGHT);
+    if rect.width < 4 || rect.height < 4 || rect.x >= desktop.width || rect.y >= max_y {
+        return;
+    }
+    let right = rect.x.saturating_add(rect.width).min(desktop.width);
+    let bottom = rect.y.saturating_add(rect.height).min(max_y);
+    let style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    draw_styled_box(buf, rect.x, rect.y, right, bottom, "┄", "┆", style, false);
 }
 
 /// Shortcuts the desktop actually honours in each empty-desktop state.
@@ -378,38 +421,67 @@ fn render_window_controls(
     let Some((min_col, max_col, close_col)) = button_columns(rect, style) else {
         return;
     };
+    let Some((cluster_start, cluster_end)) = button_cluster_span(rect, style) else {
+        return;
+    };
+
+    // Open a clean gap in the top border around and between the three window buttons.
+    for x in cluster_start..=cluster_end {
+        if let Some(c) = buf.cell_mut((x, rect.y)) {
+            c.reset();
+            c.set_symbol(" ");
+        }
+    }
+
     let dim = if focused {
         Modifier::empty()
     } else {
         Modifier::DIM
     };
     let hovered_at = |column: u16| hover == Some((column, rect.y));
+    let cluster_hovered =
+        hover.is_some_and(|(hx, hy)| hy == rect.y && hx >= cluster_start && hx <= cluster_end);
+
     match style {
         ButtonStyle::Mac => {
-            let (close_sym, min_sym, max_sym) = (
-                if hovered_at(close_col) { "⊗" } else { "●" },
-                if hovered_at(min_col) { "⊖" } else { "●" },
-                if hovered_at(max_col) { "⊕" } else { "●" },
-            );
-            for (x, sym, color) in [
-                (close_col, close_sym, Color::Red),
-                (min_col, min_sym, Color::Yellow),
-                (max_col, max_sym, Color::Green),
+            let show_glyphs = cluster_hovered;
+            let show_color = focused || cluster_hovered;
+            for (x, glyph, color) in [
+                (close_col, "⊗", Color::Red),
+                (min_col, "⊖", Color::Yellow),
+                (max_col, "⊕", Color::Green),
             ] {
+                let sym = if show_glyphs { glyph } else { "●" };
+                let cell_style = if show_color {
+                    let mut s = Style::default().fg(color);
+                    if hovered_at(x) {
+                        s = s.add_modifier(Modifier::BOLD);
+                    }
+                    s
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                };
                 if let Some(c) = buf.cell_mut((x, rect.y)) {
                     c.reset();
-                    c.set_symbol(sym)
-                        .set_style(Style::default().fg(color).add_modifier(dim));
+                    c.set_symbol(sym).set_style(cell_style);
                 }
             }
         }
         ButtonStyle::Windows => {
             let max_sym = if win.maximized { "❐" } else { "□" };
-            for (x, sym) in [(min_col, "-"), (max_col, max_sym), (close_col, "✕")] {
+            for (x, sym, is_close) in [
+                (min_col, "−", false),
+                (max_col, max_sym, false),
+                (close_col, "✕", true),
+            ] {
                 let cell_style = if hovered_at(x) {
-                    Style::default()
+                    let mut s = Style::default()
                         .add_modifier(Modifier::REVERSED)
-                        .add_modifier(Modifier::BOLD)
+                        .add_modifier(Modifier::BOLD);
+                    if is_close {
+                        s = s.fg(Color::Red);
+                    }
+                    s
                 } else {
                     Style::default().add_modifier(dim)
                 };

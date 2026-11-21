@@ -39,6 +39,50 @@ impl FileLock {
             Err(err) => Err(err).with_context(|| format!("lock session file {}", path.display())),
         }
     }
+
+    /// Writes the current process ID into the locked file so `kill` can stop a daemon even if
+    /// its IPC wire format differs from the current client build or it is unresponsive.
+    pub fn write_pid(&mut self) -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        write!(self.file, "{}", std::process::id())?;
+        self.file.flush()?;
+        Ok(())
+    }
+}
+
+/// Terminates a daemon process by PID when IPC shutdown cannot be delivered.
+#[cfg(unix)]
+pub fn terminate_process(pid: u32) -> std::io::Result<()> {
+    let pid_t = libc::pid_t::try_from(pid)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pid"))?;
+    let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Terminates a daemon process by PID when IPC shutdown cannot be delivered.
+#[cfg(windows)]
+pub fn terminate_process(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok != 0 { Ok(()) } else { Err(err) }
 }
 
 impl Drop for FileLock {

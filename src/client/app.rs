@@ -1,7 +1,10 @@
 //! `ClientApp`: client-side state, snapshot reconciliation, hit-testing, and optimistic drag geometry.
 
 use crate::client::clipboard::PaneSelection;
-use crate::client::geometry::{compute_resized_rect, compute_unmaximized_drag_rect};
+use crate::client::geometry::{
+    LinkedNeighbor, clamp_linked_resize_delta, compute_resized_rect, compute_unmaximized_drag_rect,
+    detect_snap_slot,
+};
 use crate::client::model::{
     ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds, HintCard, HitRegion,
     KeyRoute, MenuKind, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_columns,
@@ -10,8 +13,8 @@ use crate::client::model::{
 use crate::client::render::layout_hint_card;
 use crate::client::{CHROME_TOP, PENDING_GRACE};
 use crate::protocol::{
-    ClientMessage, DOCK_HEIGHT, RectDto, SessionSnapshot, SpaceId, SpaceSnapshot, WindowId,
-    WindowSnapshot,
+    ClientMessage, DOCK_HEIGHT, RectDto, SessionSnapshot, SnapSlot, SpaceId, SpaceSnapshot,
+    WindowId, WindowSnapshot,
 };
 use ratatui::layout::Rect;
 use std::collections::HashMap;
@@ -24,7 +27,7 @@ pub(crate) enum DragState {
         start_mouse_x: u16,
         start_mouse_y: u16,
         orig_rect: RectDto,
-        was_maximized: bool,
+        was_snapped_or_maximized: bool,
         restore_rect: Option<RectDto>,
         moved: bool,
     },
@@ -34,6 +37,7 @@ pub(crate) enum DragState {
         start_mouse_y: u16,
         orig_rect: RectDto,
         edges: ResizeEdges,
+        linked: Vec<LinkedNeighbor>,
         moved: bool,
     },
 }
@@ -84,13 +88,13 @@ impl DragState {
                 start_mouse_x,
                 start_mouse_y,
                 orig_rect,
-                was_maximized,
+                was_snapped_or_maximized,
                 restore_rect,
                 moved: m,
                 ..
             } => {
-                if moved && *was_maximized {
-                    // Restore to pre-maximize size anchored under the pointer on first motion.
+                if moved && *was_snapped_or_maximized {
+                    // Restore to pre-maximize/pre-snap size anchored under the pointer on first motion.
                     *orig_rect = compute_unmaximized_drag_rect(
                         *restore_rect,
                         mouse_x,
@@ -100,7 +104,7 @@ impl DragState {
                     );
                     *start_mouse_x = mouse_x;
                     *start_mouse_y = mouse_y;
-                    *was_maximized = false;
+                    *was_snapped_or_maximized = false;
                 }
                 *m = moved;
             }
@@ -333,37 +337,64 @@ impl ClientApp {
     }
 
     pub(crate) fn is_window_dragging(&self, id: WindowId) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.id() == id)
+        match &self.drag {
+            Some(DragState::Move { id: drag_id, .. }) => *drag_id == id,
+            Some(DragState::Resize {
+                id: drag_id,
+                linked,
+                ..
+            }) => *drag_id == id || linked.iter().any(|n| n.id == id),
+            None => false,
+        }
     }
 
     pub(crate) fn is_window_resizing(&self, id: WindowId) -> bool {
-        self.drag
-            .as_ref()
-            .is_some_and(|d| d.id() == id && d.is_resizing())
+        match &self.drag {
+            Some(DragState::Resize {
+                id: drag_id,
+                linked,
+                ..
+            }) => *drag_id == id || linked.iter().any(|n| n.id == id),
+            _ => false,
+        }
+    }
+
+    /// Active drag-to-edge snap preview slot while moving a window title bar.
+    pub(crate) fn active_snap_preview(&self, area: Rect) -> Option<SnapSlot> {
+        let Some(DragState::Move { moved: true, .. }) = self.drag else {
+            return None;
+        };
+        let (mx, my) = self.hover_point?;
+        let (desktop_cols, desktop_rows) = self.effective_desktop_size(area);
+        detect_snap_slot(mx, my, desktop_cols, desktop_rows)
+    }
+
+    pub(crate) fn effective_desktop_size(&self, area: Rect) -> (u16, u16) {
+        if area.width > 0 && area.height > 0 {
+            (area.width, area.height)
+        } else {
+            (
+                area.width.max(self.snapshot.desktop_cols),
+                area.height.max(self.snapshot.desktop_rows),
+            )
+        }
     }
 
     pub(crate) fn effective_rect(&self, win: &WindowSnapshot, area: Rect) -> RectDto {
         if let Some(drag) = &self.drag
-            && drag.id() == win.id
             && let Some((mx, my)) = self.hover_point
         {
-            let cols = area.width.max(self.snapshot.desktop_cols);
-            let rows = area.height.max(self.snapshot.desktop_rows);
-            // Prefer the live terminal area when non-empty so post-resize drags clamp immediately.
-            let (desktop_cols, desktop_rows) = if area.width > 0 && area.height > 0 {
-                (area.width, area.height)
-            } else {
-                (cols, rows)
-            };
-            match *drag {
+            let (desktop_cols, desktop_rows) = self.effective_desktop_size(area);
+            match drag {
                 DragState::Move {
+                    id,
                     start_mouse_x,
                     start_mouse_y,
                     orig_rect,
                     ..
-                } => {
-                    let dx = mx as i32 - start_mouse_x as i32;
-                    let dy = my as i32 - start_mouse_y as i32;
+                } if *id == win.id => {
+                    let dx = mx as i32 - *start_mouse_x as i32;
+                    let dy = my as i32 - *start_mouse_y as i32;
                     return RectDto {
                         x: (orig_rect.x as i32 + dx).max(0) as u16,
                         y: (orig_rect.y as i32 + dy).max(0) as u16,
@@ -373,21 +404,47 @@ impl ClientApp {
                     .clamp_to_desktop(desktop_cols, desktop_rows);
                 }
                 DragState::Resize {
+                    id,
                     start_mouse_x,
                     start_mouse_y,
                     orig_rect,
                     edges,
+                    linked,
                     ..
                 } => {
-                    return compute_resized_rect(
-                        orig_rect,
-                        mx as i32 - start_mouse_x as i32,
-                        my as i32 - start_mouse_y as i32,
-                        edges,
+                    let raw_dx = mx as i32 - *start_mouse_x as i32;
+                    let raw_dy = my as i32 - *start_mouse_y as i32;
+                    let (dx, dy) = clamp_linked_resize_delta(
+                        *orig_rect,
+                        *edges,
+                        linked,
+                        raw_dx,
+                        raw_dy,
                         desktop_cols,
                         desktop_rows,
                     );
+                    if *id == win.id {
+                        return compute_resized_rect(
+                            *orig_rect,
+                            dx,
+                            dy,
+                            *edges,
+                            desktop_cols,
+                            desktop_rows,
+                        );
+                    }
+                    if let Some(neighbor) = linked.iter().find(|n| n.id == win.id) {
+                        return compute_resized_rect(
+                            neighbor.orig_rect,
+                            dx,
+                            dy,
+                            neighbor.edges,
+                            desktop_cols,
+                            desktop_rows,
+                        );
+                    }
                 }
+                _ => {}
             }
         }
         win.rect
