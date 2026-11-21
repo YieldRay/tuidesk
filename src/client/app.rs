@@ -7,8 +7,8 @@ use crate::client::geometry::{
 };
 use crate::client::model::{
     ButtonStyle, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds, HintCard, HitRegion,
-    KeyRoute, MenuKind, MenuState, NATIVE_BUTTON_STYLE, RenamePrompt, ResizeEdges, button_columns,
-    scrollback_badge_layout,
+    KeyRoute, MenuKind, MenuState, NATIVE_BUTTON_STYLE, PrefixKey, RenamePrompt, ResizeEdges,
+    button_columns, scrollback_badge_layout,
 };
 use crate::client::render::layout_hint_card;
 use crate::client::{CHROME_TOP, PENDING_GRACE};
@@ -144,6 +144,9 @@ pub struct ClientApp {
     pub(crate) last_click: Option<(ClickTarget, (u16, u16), Instant)>,
     pub(crate) dock_items: Vec<DockItemBounds>,
     pub(crate) status_notice: Option<(String, Instant)>,
+    pub(crate) prefix_key: PrefixKey,
+    pub(crate) prefix_enabled: bool,
+    pub(crate) prefix_armed: bool,
     pub(crate) should_detach: bool,
     pub(crate) quit_daemon: bool,
     pub(crate) last_live_resize: Option<Instant>,
@@ -152,10 +155,19 @@ pub struct ClientApp {
 impl ClientApp {
     #[cfg(test)]
     pub(crate) fn new(snapshot: SessionSnapshot) -> Self {
-        Self::with_cwd(snapshot, None)
+        Self::with_options(snapshot, None, Some(PrefixKey::DEFAULT))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_cwd(snapshot: SessionSnapshot, cwd: Option<String>) -> Self {
+        Self::with_options(snapshot, cwd, Some(PrefixKey::DEFAULT))
+    }
+
+    pub(crate) fn with_options(
+        snapshot: SessionSnapshot,
+        cwd: Option<String>,
+        prefix: Option<PrefixKey>,
+    ) -> Self {
         Self {
             snapshot,
             cwd,
@@ -171,10 +183,22 @@ impl ClientApp {
             last_click: None,
             dock_items: Vec::new(),
             status_notice: None,
+            prefix_key: prefix.unwrap_or(PrefixKey::DEFAULT),
+            prefix_enabled: prefix.is_some(),
+            prefix_armed: false,
             should_detach: false,
             quit_daemon: false,
             last_live_resize: None,
         }
+    }
+
+    pub(crate) fn toggle_prefix_shortcuts(&mut self) {
+        self.prefix_enabled = !self.prefix_enabled;
+        self.prefix_armed = false;
+    }
+
+    pub(crate) fn disarm_prefix(&mut self) -> bool {
+        std::mem::take(&mut self.prefix_armed)
     }
 
     pub(crate) fn key_route(&self) -> KeyRoute {
@@ -268,7 +292,11 @@ impl ClientApp {
             }
         }
         let space_changed = snap.active_space != self.snapshot.active_space;
+        let prev_focus = self.snapshot.focused_window();
         self.snapshot = snap;
+        if space_changed || self.snapshot.focused_window() != prev_focus {
+            self.prefix_armed = false;
+        }
         if space_changed {
             self.desktop_selected = None;
             self.menu = None;
@@ -315,7 +343,7 @@ impl ClientApp {
 
     fn menu_target_gone(&self, menu: &MenuState) -> bool {
         match menu.kind {
-            MenuKind::Main | MenuKind::Desktop => false,
+            MenuKind::Main | MenuKind::Desktop | MenuKind::Help => false,
             MenuKind::SpaceOverflow => self.snapshot.spaces.is_empty(),
             MenuKind::WindowOverflow => self.space_windows().is_empty(),
             MenuKind::SpaceChip(id) => self.space_by_id(id).is_none(),

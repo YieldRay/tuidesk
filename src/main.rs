@@ -25,6 +25,10 @@ struct Cli {
     #[arg(long, hide = true, value_name = "SESSION")]
     daemon: Option<String>,
 
+    /// Window shortcut prefix key (e.g. ctrl-b, ctrl-a, none)
+    #[arg(long, global = true, value_name = "KEY")]
+    prefix: Option<client::PrefixSetting>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -69,6 +73,21 @@ fn session_window_count(stream: &mut LocalSocketStream) -> Option<usize> {
         Some(ServerMessage::Snapshot(snapshot)) => Some(snapshot.windows.len()),
         _ => None,
     }
+}
+
+fn resolve_prefix(cli_prefix: Option<client::PrefixSetting>) -> Result<Option<client::PrefixKey>> {
+    if let Some(setting) = cli_prefix {
+        return Ok(setting.into_key());
+    }
+    if let Ok(env_val) = std::env::var("TUIDESK_PREFIX")
+        && !env_val.trim().is_empty()
+    {
+        return env_val
+            .parse::<client::PrefixSetting>()
+            .map(client::PrefixSetting::into_key)
+            .map_err(anyhow::Error::msg);
+    }
+    Ok(Some(client::PrefixKey::DEFAULT))
 }
 
 fn main() -> Result<()> {
@@ -204,12 +223,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Attach { session }) => {
+            let prefix = resolve_prefix(cli.prefix)?;
             let endpoint = SessionEndpoint::resolve(&session)?;
-            client::run_client(&endpoint)
+            client::run_client(&endpoint, prefix)
         }
         None => {
+            let prefix = resolve_prefix(cli.prefix)?;
             let endpoint = SessionEndpoint::resolve("default")?;
-            client::run_client(&endpoint)
+            client::run_client(&endpoint, prefix)
         }
     }
 }
@@ -252,5 +273,25 @@ mod tests {
         assert_eq!(daemon_hyphen.daemon.as_deref(), Some("-work"));
 
         assert!(Cli::try_parse_from(["tuidesk", "--session", "work"]).is_err());
+
+        // Default prefix is Ctrl+B; `--prefix` supports custom ctrl keys and `none`.
+        assert_eq!(bare.prefix, None);
+        assert_eq!(
+            resolve_prefix(bare.prefix).unwrap(),
+            Some(client::PrefixKey::DEFAULT)
+        );
+        let ctrl_a = Cli::try_parse_from(["tuidesk", "--prefix", "ctrl-a"]).unwrap();
+        assert_eq!(
+            ctrl_a.prefix,
+            Some(client::PrefixSetting::Key("ctrl-a".parse().unwrap()))
+        );
+        let caret = Cli::try_parse_from(["tuidesk", "attach", "work", "--prefix", "^g"]).unwrap();
+        assert_eq!(
+            caret.prefix,
+            Some(client::PrefixSetting::Key("^g".parse().unwrap()))
+        );
+        let disabled = Cli::try_parse_from(["tuidesk", "--prefix", "none"]).unwrap();
+        assert_eq!(disabled.prefix, Some(client::PrefixSetting::None));
+        assert!(Cli::try_parse_from(["tuidesk", "--prefix", "alt-b"]).is_err());
     }
 }

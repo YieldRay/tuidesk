@@ -8,8 +8,8 @@ use crate::client::geometry::{
 use crate::client::keyboard::{dispatch_menu_action, handle_key_event, handle_paste};
 use crate::client::model::{
     ButtonStyle, ChromeHoverTarget, ConfirmDialog, ConfirmTarget, DockItemAction, HintAction,
-    HitRegion, KeyRoute, MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, ResizeEdges,
-    button_columns, scrollback_badge_layout,
+    HitRegion, KeyRoute, MenuAction, MenuKind, MenuRow, NATIVE_BUTTON_STYLE, PrefixKey,
+    ResizeEdges, button_columns, scrollback_badge_layout,
 };
 use crate::client::mouse::{chrome_hover_target, handle_mouse_event};
 use crate::client::render::{
@@ -3778,4 +3778,250 @@ fn exited_focused_window_dismisses_on_enter_esc_or_q() {
         .unwrap();
         assert_eq!(sink.take(), vec![ClientMessage::CloseWindow { id: 1 }]);
     }
+}
+
+#[test]
+fn window_prefix_chords_toggle_double_tap_and_desktop_separation() {
+    let sink = MockSink::default();
+    let area = Rect::new(0, 0, 120, 36);
+    let size = Size::new(120, 36);
+    let win1 = sample_window(
+        1,
+        RectDto {
+            x: 2,
+            y: 1,
+            width: 50,
+            height: 18,
+        },
+        1,
+        false,
+    );
+    let win2 = sample_window(
+        2,
+        RectDto {
+            x: 56,
+            y: 1,
+            width: 50,
+            height: 18,
+        },
+        2,
+        false,
+    );
+    let mut app = ClientApp::new(sample_snapshot(vec![win1, win2]));
+    assert!(app.prefix_enabled);
+    assert!(!app.prefix_armed);
+
+    // Prefix arming intercepts Ctrl+B in a focused window and shows `^B …` in the dock.
+    let ctrl_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    assert!(app.prefix_armed);
+    assert!(sink.take().is_empty());
+
+    let mut buf = Buffer::empty(area);
+    app.dock_items = layout_dock_items(&app.snapshot, area);
+    render_dock(&mut buf, area, &app);
+    let dock_row: String = (0..area.width)
+        .map(|x| buf[(x, area.height - 1)].symbol())
+        .collect();
+    assert!(dock_row.contains("^B …"), "dock row: {dock_row}");
+
+    // Second Ctrl+B sends literal 0x02 to the focused window and disarms.
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    assert!(!app.prefix_armed);
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::PtyInput {
+            id: 2,
+            data: vec![0x02],
+        }]
+    );
+
+    // Prefix + c creates a new window; Prefix + n cycles window focus; Prefix + Left snaps left.
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert!(matches!(
+        sink.take().as_slice(),
+        [ClientMessage::CreateWindow { .. }]
+    ));
+
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(sink.take(), vec![ClientMessage::FocusWindow { id: 1 }]);
+
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::SnapWindow {
+            id: 2,
+            slot: SnapSlot::Left,
+            desktop_cols: 120,
+            desktop_rows: 36,
+        }]
+    );
+
+    // Prefix + P toggles passthrough (raw) mode; Ctrl+B then passes straight to the PTY.
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert!(!app.prefix_enabled);
+    assert!(!app.prefix_armed);
+
+    let mut raw_buf = Buffer::empty(area);
+    render_dock(&mut raw_buf, area, &app);
+    let raw_dock: String = (0..area.width)
+        .map(|x| raw_buf[(x, area.height - 1)].symbol())
+        .collect();
+    assert!(raw_dock.contains("RAW"), "raw dock: {raw_dock}");
+
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::PtyInput {
+            id: 2,
+            data: vec![0x02],
+        }]
+    );
+
+    // Main menu exposes the toggle and re-enables prefix shortcuts.
+    app.open_main_menu(area);
+    let items = app.session_menu_items();
+    assert!(
+        items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TogglePrefixShortcuts)
+                && i.label.contains("Off (raw)"))
+    );
+    dispatch_menu_action(&mut app, MenuAction::TogglePrefixShortcuts, area, &sink).unwrap();
+    assert!(app.prefix_enabled);
+    let enabled_items = app.session_menu_items();
+    assert!(
+        enabled_items
+            .iter()
+            .any(|i| i.action == Some(MenuAction::TogglePrefixShortcuts)
+                && i.label.contains("Window shortcuts: Ctrl+B"))
+    );
+
+    // Desktop route no longer intercepts Ctrl+B (bare shortcuts already work on desktop).
+    app.snapshot.spaces[0].focused_window = None;
+    assert_eq!(app.key_route(), KeyRoute::Desktop);
+    handle_key_event(&mut app, ctrl_b, &sink, size).unwrap();
+    assert!(app.menu.is_none());
+    assert!(!app.prefix_armed);
+    assert!(sink.take().is_empty());
+
+    // Custom --prefix (e.g. Ctrl+A) works identically and leaves Ctrl+B untouched.
+    let mut custom = ClientApp::with_options(
+        sample_snapshot(vec![sample_window(
+            1,
+            RectDto {
+                x: 2,
+                y: 1,
+                width: 50,
+                height: 18,
+            },
+            1,
+            false,
+        )]),
+        None,
+        Some("ctrl-a".parse::<PrefixKey>().unwrap()),
+    );
+    handle_key_event(&mut custom, ctrl_b, &sink, size).unwrap();
+    assert!(!custom.prefix_armed);
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::PtyInput {
+            id: 1,
+            data: vec![0x02],
+        }]
+    );
+    let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    handle_key_event(&mut custom, ctrl_a, &sink, size).unwrap();
+    assert!(custom.prefix_armed);
+    handle_key_event(&mut custom, ctrl_a, &sink, size).unwrap();
+    assert!(!custom.prefix_armed);
+    assert_eq!(
+        sink.take(),
+        vec![ClientMessage::PtyInput {
+            id: 1,
+            data: vec![0x01],
+        }]
+    );
+
+    // `Prefix ?` opens the centered shortcut reference overlay and scrolls on compact screens.
+    let compact = Size::new(80, 12);
+    handle_key_event(&mut custom, ctrl_a, &sink, compact).unwrap();
+    handle_key_event(
+        &mut custom,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+        &sink,
+        compact,
+    )
+    .unwrap();
+    let help = custom.menu.as_ref().expect("help overlay should open");
+    assert_eq!(help.kind, MenuKind::Help);
+    assert_eq!(help.items[0].label, "Window shortcuts (Ctrl+A)");
+    assert!(help.can_scroll_down());
+
+    handle_key_event(
+        &mut custom,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &sink,
+        compact,
+    )
+    .unwrap();
+    assert_eq!(custom.menu.as_ref().unwrap().scroll_offset, 1);
+
+    handle_key_event(
+        &mut custom,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &sink,
+        compact,
+    )
+    .unwrap();
+    assert!(custom.menu.is_none());
+
+    // Bare `?` on desktop and `Keyboard shortcuts…` in the session menu open the same overlay.
+    custom.snapshot.spaces[0].focused_window = None;
+    handle_key_event(
+        &mut custom,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+        &sink,
+        size,
+    )
+    .unwrap();
+    assert_eq!(custom.menu.as_ref().map(|m| m.kind), Some(MenuKind::Help));
+    custom.close_menu();
+
+    assert!(
+        custom
+            .session_menu_items()
+            .iter()
+            .any(|i| i.action == Some(MenuAction::ShowShortcutsHelp))
+    );
+    dispatch_menu_action(&mut custom, MenuAction::ShowShortcutsHelp, area, &sink).unwrap();
+    assert_eq!(custom.menu.as_ref().map(|m| m.kind), Some(MenuKind::Help));
 }

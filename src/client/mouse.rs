@@ -31,6 +31,7 @@ pub(crate) fn handle_mouse_event(
 ) -> Result<bool> {
     let previous_hover = app.hover_point;
     app.hover_point = Some((mouse.column, mouse.row));
+    let disarmed = matches!(mouse.kind, MouseEventKind::Down(_)) && app.disarm_prefix();
 
     if app.rename.is_some() {
         if matches!(mouse.kind, MouseEventKind::Down(_))
@@ -39,25 +40,25 @@ pub(crate) fn handle_mouse_event(
             app.rename = None;
             return Ok(true);
         }
-        return Ok(false);
+        return Ok(disarmed);
     }
 
     if app.dialog.is_some() {
-        return handle_dialog_mouse(app, mouse, area, sink);
+        return Ok(handle_dialog_mouse(app, mouse, area, sink)? || disarmed);
     }
 
     if app.menu.is_some() {
-        return handle_menu_mouse(app, mouse, area, sink);
+        return Ok(handle_menu_mouse(app, mouse, area, sink)? || disarmed);
     }
 
-    match mouse.kind {
-        MouseEventKind::Down(MouseButton::Left) => handle_left_down(app, mouse, area, sink),
-        MouseEventKind::Down(MouseButton::Middle) => handle_middle_down(app, mouse, area, sink),
-        MouseEventKind::Down(MouseButton::Right) => handle_right_down(app, mouse, area, sink),
-        MouseEventKind::Drag(MouseButton::Left) => handle_left_drag(app, mouse, area, sink),
-        MouseEventKind::Up(MouseButton::Left) => handle_left_up(app, mouse, area, sink),
+    let changed = match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => handle_left_down(app, mouse, area, sink)?,
+        MouseEventKind::Down(MouseButton::Middle) => handle_middle_down(app, mouse, area, sink)?,
+        MouseEventKind::Down(MouseButton::Right) => handle_right_down(app, mouse, area, sink)?,
+        MouseEventKind::Drag(MouseButton::Left) => handle_left_drag(app, mouse, area, sink)?,
+        MouseEventKind::Up(MouseButton::Left) => handle_left_up(app, mouse, area, sink)?,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-            handle_vertical_scroll(app, mouse, area, sink)
+            handle_vertical_scroll(app, mouse, area, sink)?
         }
         MouseEventKind::Moved => {
             forward_mouse_to_pane(app, mouse, area, sink)?;
@@ -65,16 +66,17 @@ pub(crate) fn handle_mouse_event(
             // repaints itself; only chrome hover changes need a host redraw.
             let before = chrome_hover_target(app, area, previous_hover);
             let after = chrome_hover_target(app, area, Some((mouse.column, mouse.row)));
-            Ok(before != after)
+            before != after
         }
         MouseEventKind::Drag(_)
         | MouseEventKind::Up(_)
         | MouseEventKind::ScrollLeft
         | MouseEventKind::ScrollRight => {
             forward_mouse_to_pane(app, mouse, area, sink)?;
-            Ok(false)
+            false
         }
-    }
+    };
+    Ok(changed || disarmed)
 }
 
 fn handle_dialog_mouse(

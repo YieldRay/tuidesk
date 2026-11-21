@@ -4,7 +4,7 @@ use crate::client::app::ClientApp;
 use crate::client::clipboard::write_osc52;
 use crate::client::dock::layout_dock_items;
 use crate::client::keyboard::{handle_key_event, handle_paste};
-use crate::client::model::{ConfirmTarget, KeyRoute};
+use crate::client::model::{ConfirmTarget, KeyRoute, PrefixKey};
 use crate::client::mouse::handle_mouse_event;
 use crate::client::render::{place_cursor, render_desktop};
 use crate::endpoint::{SessionEndpoint, connect_or_spawn_daemon};
@@ -140,7 +140,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
+pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Result<()> {
     let stream = Arc::new(connect_or_spawn_daemon(endpoint)?);
     let sender = DaemonSender::new(Arc::clone(&stream));
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 36));
@@ -250,7 +250,7 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
     let backend = CrosstermBackend::new(frame_out.clone());
     let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
 
-    let mut app = ClientApp::with_cwd(initial_snapshot, client_cwd);
+    let mut app = ClientApp::with_options(initial_snapshot, client_cwd, prefix);
     let mut needs_redraw = true;
     let mut active_cursor_style = CursorStyle::Default;
     let mut last_reported_size = (cols, rows);
@@ -352,11 +352,16 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         let was_window_route = app.key_route() == KeyRoute::Window;
                         let had_selection = app.selection.is_some();
+                        let prev_prefix = (app.prefix_enabled, app.prefix_armed);
                         let sz = Size::new(last_reported_size.0, last_reported_size.1);
                         handle_key_event(&mut app, key, &sender, sz)?;
                         // Forwarded PTY keys repaint when the daemon sends back the updated screen;
-                        // only redraw immediately if local UI chrome or selection changed.
-                        if !was_window_route || had_selection {
+                        // only redraw immediately if local UI chrome, selection, or prefix state changed.
+                        if !was_window_route
+                            || app.key_route() != KeyRoute::Window
+                            || had_selection
+                            || (app.prefix_enabled, app.prefix_armed) != prev_prefix
+                        {
                             needs_redraw = true;
                         }
                     }
@@ -369,8 +374,9 @@ pub fn run_client(endpoint: &SessionEndpoint) -> Result<()> {
                     Event::Paste(text) => {
                         let was_window_route = app.key_route() == KeyRoute::Window;
                         let had_selection = app.selection.is_some();
+                        let was_armed = app.prefix_armed;
                         handle_paste(&mut app, &text, &sender)?;
-                        if !was_window_route || had_selection {
+                        if !was_window_route || had_selection || was_armed {
                             needs_redraw = true;
                         }
                     }

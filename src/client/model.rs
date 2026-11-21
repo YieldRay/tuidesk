@@ -2,7 +2,97 @@
 
 use crate::client::text::display_width;
 use crate::protocol::{DOCK_HEIGHT, RectDto, SnapSlot, SpaceId, WindowId};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
+use std::str::FromStr;
+
+/// Configurable tmux/screen-style prefix key for window shortcuts (`--prefix`).
+///
+/// Always stores an ASCII control letter (`'a'..='z'`), e.g. `Ctrl+B` or `Ctrl+A`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixKey(char);
+
+impl PrefixKey {
+    pub const DEFAULT: Self = Self('b');
+
+    pub(crate) fn matches(self, key: KeyEvent) -> bool {
+        key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.0)
+    }
+
+    /// Raw control byte (`0x01..=0x1a`) forwarded when the user presses the prefix twice.
+    pub(crate) fn control_byte(self) -> u8 {
+        (self.0 as u8) - b'a' + 1
+    }
+
+    /// Compact dock label such as `^B`.
+    pub(crate) fn caret_label(self) -> String {
+        format!("^{}", self.0.to_ascii_uppercase())
+    }
+
+    /// Human-readable menu label such as `Ctrl+B`.
+    pub(crate) fn display_label(self) -> String {
+        format!("Ctrl+{}", self.0.to_ascii_uppercase())
+    }
+}
+
+impl Default for PrefixKey {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl FromStr for PrefixKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        let rest = normalized
+            .strip_prefix("ctrl-")
+            .or_else(|| normalized.strip_prefix("ctrl+"))
+            .or_else(|| normalized.strip_prefix("c-"))
+            .or_else(|| normalized.strip_prefix('^'));
+        if let Some(rest) = rest {
+            let mut chars = rest.chars();
+            if let (Some(c), None) = (chars.next(), chars.next())
+                && c.is_ascii_lowercase()
+            {
+                return Ok(Self(c));
+            }
+        }
+        Err(format!(
+            "invalid prefix '{s}': expected 'ctrl-a'..'ctrl-z' (or '^b', 'c-a') or 'none'"
+        ))
+    }
+}
+
+/// Parsed `--prefix` CLI/env setting: either a specific control key or disabled (`none`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixSetting {
+    Key(PrefixKey),
+    None,
+}
+
+impl PrefixSetting {
+    pub fn into_key(self) -> Option<PrefixKey> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::None => None,
+        }
+    }
+}
+
+impl FromStr for PrefixSetting {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        if normalized == "none" || normalized == "off" {
+            return Ok(Self::None);
+        }
+        PrefixKey::from_str(&normalized).map(Self::Key)
+    }
+}
 
 /// Window control placement follows the host platform's desktop convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +307,8 @@ pub(crate) enum MenuKind {
     SpaceOverflow,
     /// Window picker opened from the dock overflow pill.
     WindowOverflow,
+    /// Scrollable keyboard-shortcut reference opened from `Prefix ?` or the session menu.
+    Help,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +336,8 @@ pub(crate) enum MenuAction {
     MoveWindowToSpace(WindowId, SpaceId),
     RenameSpace(SpaceId),
     CloseSpace(SpaceId),
+    TogglePrefixShortcuts,
+    ShowShortcutsHelp,
     Detach,
     QuitAll,
 }
@@ -288,6 +382,17 @@ impl MenuItem {
             separator_before: false,
         }
     }
+
+    /// Non-interactive informational row (rendered in normal text, unlike accent section headers).
+    pub(crate) fn info(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: None,
+            enabled: true,
+            danger: false,
+            separator_before: false,
+        }
+    }
 }
 
 /// Who owns the keyboard for the current UI state.
@@ -301,7 +406,7 @@ pub(crate) enum KeyRoute {
     Rename,
     /// No window is focused, so keys drive the desktop.
     Desktop,
-    /// A focused window owns every keystroke.
+    /// A focused window receives keystrokes (with optional prefix chords).
     Window,
 }
 
@@ -647,8 +752,13 @@ impl MenuState {
             .max(12.min(area.width));
         let desired_h = Self::content_height(&self.items);
         self.height = desired_h.min(max_y).max(3.min(max_y));
-        self.x = self.x.min(area.width.saturating_sub(self.width));
-        self.y = self.y.min(max_y.saturating_sub(self.height));
+        if self.kind == MenuKind::Help {
+            self.x = area.width.saturating_sub(self.width) / 2;
+            self.y = max_y.saturating_sub(self.height) / 2;
+        } else {
+            self.x = self.x.min(area.width.saturating_sub(self.width));
+            self.y = self.y.min(max_y.saturating_sub(self.height));
+        }
         self.scroll_offset = self.scroll_offset.min(self.max_scroll());
         if let Some(sel) = self.selected {
             self.ensure_item_visible(sel);

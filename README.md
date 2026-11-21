@@ -50,7 +50,7 @@ The first launch opens a desktop with a single terminal window and a dock along 
 - **Resize:** drag any border or corner — edges highlight on hover, flush borders between adjacent tiled windows resize together, the PTY resizes live, and a centered `cols×rows` badge shows the inner size.
 - **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right` / `Tile top` / `Tile bottom`, or open `≡ Menu` for `Tile master + stack`, `Tile grid`, and `Cascade`.
 - **Scrollback:** scroll inside any window to view history; click the bottom-right `↑ N/M` badge (or type) to jump back to live output.
-- **Menu & detach:** click `≡ Menu` (or right-click empty desktop space), or press `m` / `Ctrl+B` / `Alt+Space` on the desktop; press `q` on the desktop to detach.
+- **Menu & detach:** click `≡ Menu` (or right-click empty desktop space), press `m` / `Alt+Space` on the desktop, or use `Ctrl+B m` / `Ctrl+B d` inside a focused window.
 
 ## Features
 
@@ -103,11 +103,33 @@ A session holds any number of virtual desktops, each with its own windows, stack
 
 ## Keyboard
 
-A **focused window owns the keyboard** — every keystroke and paste is forwarded directly to its PTY so terminal applications keep their full keybindings.
+### Focused Window & Prefix Shortcuts
+
+Focused windows forward normal keys and pastes straight to their PTY. By default, a tmux-style prefix key (`Ctrl+B`, configurable via `--prefix` or `TUIDESK_PREFIX`) arms window and space chords inside a focused window, showing `^B …` in the dock while waiting for the next key.
+
+- **Send literal prefix:** press the prefix key twice (e.g. `Ctrl+B Ctrl+B`) to send the raw control byte to the running application.
+- **Toggle raw passthrough:** press `Ctrl+B P`, toggle **Window shortcuts** in `≡ Menu`, or launch with `--prefix none` to pass every key directly to the focused window (`RAW` appears in the dock).
+
+| Chord (after prefix) | Action |
+| --- | --- |
+| `Ctrl+B` (repeat) | Send literal prefix byte to the focused window |
+| `c` | New terminal window |
+| `x` | Close focused window (confirms when busy) |
+| `z` | Toggle maximize / restore |
+| `n` / `p` or `Tab` / `Shift+Tab` | Focus next / previous window in the active space |
+| `←` / `→` / `↑` / `↓` | Snap focused window left / right / top / bottom |
+| `t` / `g` | Tile master + stack / tile grid |
+| `1` … `9`, `[` / `]` | Switch to space 1–9, previous / next space |
+| `m` | Open the session menu |
+| `f` | Focus desktop |
+| `d` | Detach (leave daemon and windows running) |
+| `P` | Toggle window shortcuts on / off (raw mode) |
+| `?` | Show shortcuts help |
+| `Esc` | Cancel armed prefix |
 
 ### Desktop Route
 
-Active when no window is focused (click empty desktop space, pick `Focus desktop`, or minimize all windows). An empty desktop also displays a clickable shortcut card.
+Active when no window is focused (click empty desktop space, press `Ctrl+B f`, pick `Focus desktop`, or minimize all windows). Desktop shortcuts are bare keys (no prefix needed), and an empty desktop displays a clickable shortcut card.
 
 | Key | Action |
 | --- | --- |
@@ -118,7 +140,8 @@ Active when no window is focused (click empty desktop space, pick `Focus desktop
 | `n` | New terminal window |
 | `1` … `9` | Switch to space 1–9 |
 | `[` / `]` | Previous / next space |
-| `m`, `Ctrl+B`, `Alt+Space` | Open the session menu |
+| `m`, `Alt+Space` | Open the session menu |
+| `?` | Show shortcuts help |
 | `Esc` | Clear window selection |
 | `q` | Detach (leave daemon and windows running) |
 
@@ -135,15 +158,15 @@ Active when no window is focused (click empty desktop space, pick `Focus desktop
 `tuidesk` can run inside one of its own windows. Give the inner instance a separate session name so it runs its own daemon instead of attaching to the outer session:
 
 ```bash
-tuidesk attach inner
+tuidesk attach inner --prefix ctrl-a
 ```
 
-Because focused windows forward all keys directly, `Ctrl+B` reaches the inner instance normally. If the outer menu is open, `Ctrl+B` dismisses it and forwards `Ctrl+B` to the focused pane.
+Use a distinct `--prefix` (or `--prefix none` / `Ctrl+B P` raw mode), or press the outer prefix twice (`Ctrl+B Ctrl+B`) to forward it into the inner session or nested `tmux`.
 
 ## CLI Reference
 
 ```
-tuidesk [COMMAND]
+tuidesk [OPTIONS] [COMMAND]
 
 Commands:
   attach [SESSION]         Attach to or create a session [default: default]
@@ -153,6 +176,8 @@ Commands:
       -y, --yes            Skip the confirmation prompt
 
 Options:
+      --prefix <KEY>       Window shortcut prefix key (e.g. ctrl-b, ctrl-a, none)
+                           [default: ctrl-b; env: TUIDESK_PREFIX]
   -h, --help               Print help
   -V, --version            Print version
 ```

@@ -5,7 +5,7 @@ use crate::client::dock::has_duplicate_titles;
 use crate::client::model::{
     ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt,
 };
-use crate::client::text::truncate_display_width;
+use crate::client::text::{display_width, truncate_display_width};
 use crate::protocol::{DOCK_HEIGHT, SnapSlot, SpaceId, SpaceSnapshot, WindowId};
 use ratatui::layout::Rect;
 
@@ -76,6 +76,19 @@ impl ClientApp {
         }
 
         items.push(MenuItem::header("Session"));
+        let shortcut_label = if self.prefix_enabled {
+            format!("  Window shortcuts: {}", self.prefix_key.display_label())
+        } else {
+            "  Window shortcuts: Off (raw)".to_string()
+        };
+        items.push(MenuItem::action(
+            shortcut_label,
+            MenuAction::TogglePrefixShortcuts,
+        ));
+        items.push(MenuItem::action(
+            "  Shortcuts help…",
+            MenuAction::ShowShortcutsHelp,
+        ));
         items.push(MenuItem::action(
             "  Detach (keep running)",
             MenuAction::Detach,
@@ -101,10 +114,15 @@ impl ClientApp {
             .max(3.min(max_y));
         let max_x = area.width.saturating_sub(width);
         let max_top = max_y.saturating_sub(height);
+        let (x, y) = if kind == MenuKind::Help {
+            (max_x / 2, max_top / 2)
+        } else {
+            (anchor.0.min(max_x), anchor.1.min(max_top))
+        };
         self.menu = Some(MenuState {
             kind,
-            x: anchor.0.min(max_x),
-            y: anchor.1.min(max_top),
+            x,
+            y,
             width,
             height,
             scroll_offset: 0,
@@ -134,6 +152,49 @@ impl ClientApp {
     pub(crate) fn open_desktop_menu(&mut self, area: Rect, at: (u16, u16)) {
         let items = self.session_menu_items();
         self.open_menu(MenuKind::Desktop, items, at, 26, area);
+    }
+
+    pub(crate) fn open_shortcuts_help(&mut self, area: Rect) {
+        let prefix = self.prefix_key.display_label();
+        let window_header = if self.prefix_enabled {
+            format!("Window shortcuts ({prefix})")
+        } else {
+            format!("Window shortcuts ({prefix} · off)")
+        };
+        let mut items = vec![MenuItem::header(window_header)];
+        let window_entries = [
+            (prefix.as_str(), "Send literal prefix"),
+            ("c", "New window"),
+            ("x", "Close focused window"),
+            ("z", "Maximize / restore"),
+            ("n / p / Tab", "Focus next / previous window"),
+            ("← → ↑ ↓", "Snap left / right / top / bottom"),
+            ("t / g", "Tile master + stack / grid"),
+            ("1–9, [ / ]", "Switch space"),
+            ("m / f / d", "Menu / focus desktop / detach"),
+            ("P", "Toggle window shortcuts"),
+            ("?", "Show shortcuts"),
+        ];
+        let format_row = |key: &str, desc: &str| {
+            let pad = 12usize.saturating_sub(usize::from(display_width(key)));
+            MenuItem::info(format!("  {key}{}  {desc}", " ".repeat(pad)))
+        };
+        for (key, desc) in window_entries {
+            items.push(format_row(key, desc));
+        }
+        items.push(MenuItem::header("Desktop shortcuts (no window focused)"));
+        let desktop_entries = [
+            ("← → / h l", "Select window"),
+            ("Enter / Del", "Focus / close selected"),
+            ("Tab", "Focus most recent window"),
+            ("n / m / q", "New window / menu / detach"),
+            ("1–9, [ / ]", "Switch space"),
+            ("?", "Show shortcuts"),
+        ];
+        for (key, desc) in desktop_entries {
+            items.push(format_row(key, desc));
+        }
+        self.open_menu(MenuKind::Help, items, (0, 0), 46, area);
     }
 
     pub(crate) fn open_space_menu(&mut self, id: SpaceId, area: Rect, anchor_x: u16) {
@@ -450,6 +511,7 @@ impl ClientApp {
             .map(|(idx, _)| idx)
             .collect();
         if actionable.is_empty() {
+            menu.scroll_by(delta as isize);
             return;
         }
         let current_pos = menu
@@ -492,6 +554,8 @@ impl ClientApp {
         if let Some(idx) = target {
             menu.selected = Some(idx);
             menu.ensure_item_visible(idx);
+        } else {
+            menu.scroll_offset = if first { 0 } else { menu.max_scroll() };
         }
     }
 

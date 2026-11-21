@@ -4,7 +4,7 @@ use crate::daemon::shell::discover_system_shells;
 use crate::daemon::window::{ManagedWindow, PtyOutputEvent};
 use crate::protocol::{
     DOCK_HEIGHT, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, MIN_WINDOW_HEIGHT, RectDto, ServerMessage,
-    SessionSnapshot, ShellInfo, SpaceId, SpaceSnapshot, WindowId, WindowSnapshot,
+    SessionSnapshot, ShellInfo, SnapSlot, SpaceId, SpaceSnapshot, WindowId, WindowSnapshot,
 };
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
@@ -408,7 +408,7 @@ impl SessionState {
     }
 
     pub(crate) fn focus_window(&mut self, id: WindowId) {
-        let next_z = self.next_z_order;
+        let next_z = self.allocate_z_order();
         let Some(space_id) = self.window_mut(id).map(|win| {
             win.minimized = false;
             win.has_alert = false;
@@ -417,11 +417,120 @@ impl SessionState {
         }) else {
             return;
         };
-        self.next_z_order += 1;
-        // Focusing a window on another space brings that space forward.
-        self.focus_in_space(space_id, Some(id));
-        if self.active_space != space_id {
-            self.switch_space(space_id);
+        self.activate_window_space(space_id, id);
+    }
+
+    pub(crate) fn move_resize_window(&mut self, id: WindowId, rect: RectDto) {
+        let dcols = self.desktop_cols;
+        let drows = self.desktop_rows;
+        if let Some(win) = self.window_mut(id) {
+            win.maximized = false;
+            win.snap = None;
+            win.restore_rect = None;
+            win.resize_pty(rect, dcols, drows);
+            self.mark_metadata_dirty();
+        }
+    }
+
+    pub(crate) fn snap_window(
+        &mut self,
+        id: WindowId,
+        slot: SnapSlot,
+        desktop_cols: u16,
+        desktop_rows: u16,
+    ) {
+        self.set_desktop_size(desktop_cols, desktop_rows);
+        let dcols = self.desktop_cols;
+        let drows = self.desktop_rows;
+        let target = slot.rect(dcols, drows);
+        let next_z = self.allocate_z_order();
+        let Some(space) = self.window_mut(id).map(|win| {
+            // Keep the original floating rect if moving directly between snap/maximize states.
+            if !win.maximized && win.snap.is_none() {
+                win.restore_rect = Some(win.rect);
+            }
+            win.minimized = false;
+            win.maximized = false;
+            win.snap = Some(slot);
+            win.has_alert = false;
+            win.z_order = next_z;
+            win.resize_pty(target, dcols, drows);
+            win.space
+        }) else {
+            return;
+        };
+        self.activate_window_space(space, id);
+    }
+
+    pub(crate) fn set_minimized(&mut self, id: WindowId, minimized: bool) {
+        let next_z = if minimized {
+            0
+        } else {
+            self.allocate_z_order()
+        };
+        let Some(space) = self.window_mut(id).map(|win| {
+            win.minimized = minimized;
+            if !minimized {
+                win.has_alert = false;
+                win.z_order = next_z;
+            }
+            win.space
+        }) else {
+            return;
+        };
+        if !minimized {
+            self.activate_window_space(space, id);
+        } else {
+            self.repair_focus(space);
+            self.mark_metadata_dirty();
+        }
+    }
+
+    pub(crate) fn toggle_maximize(&mut self, id: WindowId, desktop_cols: u16, desktop_rows: u16) {
+        self.set_desktop_size(desktop_cols, desktop_rows);
+        let max_rect = self.maximized_rect();
+        let dcols = self.desktop_cols;
+        let drows = self.desktop_rows;
+        let (default_w, default_h) = RectDto::default_restore_size(dcols, drows);
+        let next_z = self.allocate_z_order();
+        let Some(space) = self.window_mut(id).map(|win| {
+            win.minimized = false;
+            win.has_alert = false;
+            if win.maximized {
+                win.maximized = false;
+                win.snap = None;
+                let target = win.restore_rect.take().unwrap_or(RectDto {
+                    x: 4,
+                    y: 2,
+                    width: default_w,
+                    height: default_h,
+                });
+                win.resize_pty(target, dcols, drows);
+            } else {
+                if win.snap.is_none() {
+                    win.restore_rect = Some(win.rect);
+                }
+                win.snap = None;
+                win.maximized = true;
+                win.resize_pty(max_rect, dcols, drows);
+            }
+            win.z_order = next_z;
+            win.space
+        }) else {
+            return;
+        };
+        self.activate_window_space(space, id);
+    }
+
+    pub(crate) fn set_desktop_size(&mut self, desktop_cols: u16, desktop_rows: u16) {
+        self.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
+        self.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+    }
+
+    fn activate_window_space(&mut self, space: SpaceId, id: WindowId) {
+        self.focus_in_space(space, Some(id));
+        if self.active_space != space {
+            self.switch_space(space);
         }
         self.mark_metadata_dirty();
     }

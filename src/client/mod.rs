@@ -30,4 +30,5 @@ pub(crate) const ACCENT: Color = Color::Cyan;
 pub(crate) const TITLE_CAP_LEFT: char = '┤';
 pub(crate) const TITLE_CAP_RIGHT: char = '├';
 
+pub use model::{PrefixKey, PrefixSetting};
 pub use runtime::run_client;

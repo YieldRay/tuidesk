@@ -4,10 +4,7 @@ use crate::daemon::shell::discover_system_shells;
 use crate::daemon::state::{ClientConnection, ClientOutbox, SessionState};
 use crate::daemon::window::PtyOutputEvent;
 use crate::platform::verify_peer_credentials;
-use crate::protocol::{
-    ClientMessage, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, RectDto, ServerMessage, WindowId,
-    read_frame, write_frame,
-};
+use crate::protocol::{ClientMessage, ServerMessage, WindowId, read_frame, write_frame};
 use interprocess::local_socket::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -254,8 +251,7 @@ impl SessionDaemon {
                 desktop_rows,
                 cwd,
             } => {
-                state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
-                state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+                state.set_desktop_size(desktop_cols, desktop_rows);
                 state.available_shells = discover_system_shells();
                 if let Some(conn) = state.clients.get_mut(&client_id) {
                     conn.attached = true;
@@ -275,8 +271,7 @@ impl SessionDaemon {
                 desktop_cols,
                 desktop_rows,
             } => {
-                state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
-                state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+                state.set_desktop_size(desktop_cols, desktop_rows);
                 state.fit_windows_to_desktop(None);
                 state.mark_metadata_dirty();
             }
@@ -308,118 +303,19 @@ impl SessionDaemon {
                 state.focus_in_space(active, None);
                 state.mark_metadata_dirty();
             }
-            ClientMessage::MoveResizeWindow { id, rect } => {
-                let dcols = state.desktop_cols;
-                let drows = state.desktop_rows;
-                if let Some(win) = state.window_mut(id) {
-                    win.maximized = false;
-                    win.snap = None;
-                    win.restore_rect = None;
-                    win.resize_pty(rect, dcols, drows);
-                    state.mark_metadata_dirty();
-                }
-            }
+            ClientMessage::MoveResizeWindow { id, rect } => state.move_resize_window(id, rect),
             ClientMessage::SnapWindow {
                 id,
                 slot,
                 desktop_cols,
                 desktop_rows,
-            } => {
-                state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
-                state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
-                let dcols = state.desktop_cols;
-                let drows = state.desktop_rows;
-                let target = slot.rect(dcols, drows);
-                let next_z = state.allocate_z_order();
-                let Some(space) = state.window_mut(id).map(|win| {
-                    // Keep the original floating rect if moving directly between snap/maximize states.
-                    if !win.maximized && win.snap.is_none() {
-                        win.restore_rect = Some(win.rect);
-                    }
-                    win.minimized = false;
-                    win.maximized = false;
-                    win.snap = Some(slot);
-                    win.has_alert = false;
-                    win.z_order = next_z;
-                    win.resize_pty(target, dcols, drows);
-                    win.space
-                }) else {
-                    return;
-                };
-                state.focus_in_space(space, Some(id));
-                if state.active_space != space {
-                    state.switch_space(space);
-                }
-                state.mark_metadata_dirty();
-            }
-            ClientMessage::SetMinimized { id, minimized } => {
-                let next_z = if minimized {
-                    0
-                } else {
-                    state.allocate_z_order()
-                };
-                let Some(space) = state.window_mut(id).map(|win| {
-                    win.minimized = minimized;
-                    if !minimized {
-                        win.has_alert = false;
-                        win.z_order = next_z;
-                    }
-                    win.space
-                }) else {
-                    return;
-                };
-                if !minimized {
-                    state.focus_in_space(space, Some(id));
-                    state.switch_space(space);
-                } else {
-                    state.repair_focus(space);
-                }
-                state.mark_metadata_dirty();
-            }
+            } => state.snap_window(id, slot, desktop_cols, desktop_rows),
+            ClientMessage::SetMinimized { id, minimized } => state.set_minimized(id, minimized),
             ClientMessage::ToggleMaximize {
                 id,
                 desktop_cols,
                 desktop_rows,
-            } => {
-                state.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
-                state.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
-                let max_rect = state.maximized_rect();
-                let dcols = state.desktop_cols;
-                let drows = state.desktop_rows;
-                let (default_w, default_h) = RectDto::default_restore_size(dcols, drows);
-                let next_z = state.allocate_z_order();
-                let Some(space) = state.window_mut(id).map(|win| {
-                    win.minimized = false;
-                    win.has_alert = false;
-                    if win.maximized {
-                        win.maximized = false;
-                        win.snap = None;
-                        let target = win.restore_rect.take().unwrap_or(RectDto {
-                            x: 4,
-                            y: 2,
-                            width: default_w,
-                            height: default_h,
-                        });
-                        win.resize_pty(target, dcols, drows);
-                    } else {
-                        if win.snap.is_none() {
-                            win.restore_rect = Some(win.rect);
-                        }
-                        win.snap = None;
-                        win.maximized = true;
-                        win.resize_pty(max_rect, dcols, drows);
-                    }
-                    win.z_order = next_z;
-                    win.space
-                }) else {
-                    return;
-                };
-                state.focus_in_space(space, Some(id));
-                if state.active_space != space {
-                    state.switch_space(space);
-                }
-                state.mark_metadata_dirty();
-            }
+            } => state.toggle_maximize(id, desktop_cols, desktop_rows),
             ClientMessage::HideAllWindows => {
                 let active = state.active_space;
                 for win in &mut state.windows {
