@@ -24,7 +24,7 @@ crossterm = { version = "0.29", features = ["bracketed-paste"] }
 interprocess = "2.4"
 portable-pty = "0.9"
 postcard = { version = "1.1", features = ["use-std"] }
-ratatui = { version = "0.30", features = ["crossterm"] }
+ratatui = { version = "0.30", features = ["crossterm", "unstable-rendered-line-info"] }
 serde = { version = "1.0", features = ["derive"] }
 unicode-width = "0.2"
 vt100 = "0.18"
@@ -44,6 +44,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
-    "Win32_System_Memory",
     "Win32_System_Threading",
 ] }

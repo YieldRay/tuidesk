@@ -1,9 +1,25 @@
 //! Unicode display-width measurement and column-aware truncation helpers.
 
+use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) fn display_width(text: &str) -> u16 {
     text.width().min(u16::MAX as usize) as u16
+}
+
+/// Number of display rows `text` occupies when word-wrapped into `inner_width` columns.
+pub(crate) fn wrapped_line_count(text: &str, inner_width: u16) -> u16 {
+    let rows = Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .line_count(inner_width);
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+/// Collapses control characters into spaces so terminal titles stay on one display line.
+pub(crate) fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Truncates `text` so its terminal display width stays within `max_cols`, appending `…` when

@@ -63,15 +63,16 @@ pub fn encode_key_event(key: KeyEvent, modes: &TerminalModes) -> Vec<u8> {
                 vec![b'\t']
             }
         }
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
-        KeyCode::Backspace => {
+        KeyCode::BackTab => {
             if alt {
-                vec![0x1b, 0x7f]
-            } else if ctrl {
-                vec![0x08]
+                b"\x1b\x1b[Z".to_vec()
             } else {
-                vec![0x7f]
+                b"\x1b[Z".to_vec()
             }
+        }
+        KeyCode::Backspace => {
+            let b = if ctrl { 0x08 } else { 0x7f };
+            if alt { vec![0x1b, b] } else { vec![b] }
         }
         KeyCode::Esc => {
             if alt {
@@ -171,20 +172,30 @@ pub fn encode_mouse_for_pane(
             }
             35
         }
+        MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollDown
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight
+            if matches!(modes.mouse_mode, MouseMode::Press) =>
+        {
+            return None;
+        }
         MouseEventKind::ScrollUp => 64,
         MouseEventKind::ScrollDown => 65,
         MouseEventKind::ScrollLeft => 66,
         MouseEventKind::ScrollRight => 67,
     };
 
-    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-        cb |= 4;
-    }
-    if mouse.modifiers.contains(KeyModifiers::ALT) {
-        cb |= 8;
-    }
-    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
-        cb |= 16;
+    if !matches!(modes.mouse_mode, MouseMode::Press) {
+        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            cb |= 4;
+        }
+        if mouse.modifiers.contains(KeyModifiers::ALT) {
+            cb |= 8;
+        }
+        if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+            cb |= 16;
+        }
     }
 
     let x = local_col.saturating_add(1);
@@ -205,7 +216,11 @@ pub fn encode_mouse_for_pane(
             if x > 223 || y > 223 {
                 return None;
             }
-            let code = if is_release { 3 } else { cb };
+            let code = if is_release {
+                3 | (cb & 0b0001_1100)
+            } else {
+                cb
+            };
             let cx = (x as u8) + 32;
             let cy = (y as u8) + 32;
             Some(vec![0x1b, b'[', b'M', code + 32, cx, cy])
@@ -215,7 +230,11 @@ pub fn encode_mouse_for_pane(
             if x > 2015 || y > 2015 {
                 return None;
             }
-            let code = if is_release { 3 } else { cb };
+            let code = if is_release {
+                3 | (cb & 0b0001_1100)
+            } else {
+                cb
+            };
             let mut out = Vec::with_capacity(12);
             out.extend_from_slice(b"\x1b[M");
             push_utf8_codepoint(&mut out, u32::from(code) + 32);
@@ -239,17 +258,8 @@ mod tests {
 
     fn default_modes() -> TerminalModes {
         TerminalModes {
-            cursor_row: 0,
-            cursor_col: 0,
-            cursor_style: crate::protocol::CursorStyle::Default,
-            hide_cursor: false,
-            application_cursor: false,
-            application_keypad: false,
-            bracketed_paste: false,
             mouse_mode: MouseMode::PressRelease,
-            mouse_encoding: MouseEncoding::Sgr,
-            scrollback: 0,
-            scrollback_len: 0,
+            ..TerminalModes::default()
         }
     }
 
@@ -389,5 +399,41 @@ mod tests {
             encode_mouse_for_pane(up, 4, 2, &modes),
             Some(b"\x1b[<0;5;3m".to_vec())
         );
+
+        // Ctrl+Alt+Backspace emits ESC + 0x08 rather than dropping Ctrl.
+        assert_eq!(
+            encode_key_event(
+                KeyEvent::new(
+                    KeyCode::Backspace,
+                    KeyModifiers::CONTROL | KeyModifiers::ALT
+                ),
+                &modes
+            ),
+            vec![0x1b, 0x08]
+        );
+
+        // Classic X10/UTF-8 release preserves Shift/Alt/Ctrl modifier bits.
+        let mut legacy = default_modes();
+        legacy.mouse_encoding = MouseEncoding::Default;
+        let mod_up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        };
+        assert_eq!(
+            encode_mouse_for_pane(mod_up, 4, 2, &legacy),
+            Some(vec![0x1b, b'[', b'M', (3 | 4 | 16) + 32, 5 + 32, 3 + 32])
+        );
+
+        // X10 Press-only mode filters out scroll events and modifier bits.
+        legacy.mouse_mode = MouseMode::Press;
+        let scroll = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(encode_mouse_for_pane(scroll, 4, 2, &legacy), None);
     }
 }

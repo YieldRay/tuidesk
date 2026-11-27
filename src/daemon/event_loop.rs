@@ -1,13 +1,13 @@
 //! Daemon event loop and local IPC accept/client threads.
 
 use crate::daemon::state::{ClientOutbox, SessionState};
-use crate::daemon::window::PtyOutputEvent;
+use crate::endpoint::SessionEndpoint;
 use crate::platform::verify_peer_credentials;
-use crate::protocol::{ClientMessage, WindowId, read_frame, write_frame};
+use crate::protocol::{ClientMessage, read_frame, write_frame};
 use interprocess::local_socket::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,19 +25,40 @@ const SYNC_UPDATE_MAX_HOLD: Duration = Duration::from_millis(32);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Installs async-signal-safe `SIGTERM`/`SIGINT` handlers so terminating the daemon process
+/// still runs `shutdown_all()` and removes its socket cleanly.
+#[cfg(unix)]
+pub fn install_signal_handlers() {
+    extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+        SIGNAL_SHUTDOWN.store(true, Ordering::Relaxed);
+    }
+
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+pub fn install_signal_handlers() {}
+
 pub(crate) enum ClientEvent {
     Command { client_id: u64, msg: ClientMessage },
     Connected { client_id: u64, tx: ClientOutbox },
     Disconnected { client_id: u64 },
 }
 
-/// Channels wiring the daemon's control plane (IPC), PTY output, and loop wakeups together.
+/// Channels wiring the daemon's control plane (IPC) and loop wakeups together.
 pub(crate) struct DaemonChannels {
     pub(crate) wake_rx: Receiver<()>,
     pub(crate) event_rx: Receiver<ClientEvent>,
-    pub(crate) pty_rx: Receiver<PtyOutputEvent>,
     pub(crate) event_tx: Sender<ClientEvent>,
-    pub(crate) pty_tx: SyncSender<PtyOutputEvent>,
     pub(crate) wake_tx: Sender<()>,
 }
 
@@ -56,18 +77,17 @@ impl SessionDaemon {
 
     pub(crate) fn run(
         &mut self,
+        endpoint: &SessionEndpoint,
         listener: interprocess::local_socket::Listener,
         channels: DaemonChannels,
     ) {
         let DaemonChannels {
             wake_rx,
             event_rx,
-            pty_rx,
             event_tx,
-            pty_tx,
             wake_tx,
         } = channels;
-        spawn_accept_loop(
+        let accept_handle = spawn_accept_loop(
             listener,
             event_tx.clone(),
             wake_tx.clone(),
@@ -78,7 +98,7 @@ impl SessionDaemon {
         let mut pty_burst_started: Option<Instant> = None;
         let mut pty_last_output: Option<Instant> = None;
 
-        while self.running.load(Ordering::Relaxed) {
+        while self.running.load(Ordering::Relaxed) && !SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
             let now = Instant::now();
             let poll_interval = if self.state.is_dirty() && self.state.has_attached_clients() {
                 next_broadcast_delay(
@@ -100,6 +120,10 @@ impl SessionDaemon {
             // Coalesce burst wake signals so we run one clean tick per wakeup burst.
             while wake_rx.try_recv().is_ok() {}
 
+            if SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
+                break;
+            }
+
             // Control-plane IPC events always take priority so high-speed PTY output can never
             // starve window creation, close confirmations, or daemon shutdown.
             let mut ui_control_changed = false;
@@ -109,7 +133,7 @@ impl SessionDaemon {
                     ClientEvent::Command { msg, .. }
                         if !matches!(msg, ClientMessage::PtyInput { .. })
                 );
-                self.handle_client_event(ev, &pty_tx, &wake_tx);
+                self.handle_client_event(ev, &wake_tx);
                 if is_ui_cmd {
                     ui_control_changed = true;
                 }
@@ -118,38 +142,26 @@ impl SessionDaemon {
                 }
             }
 
-            let mut pty_bytes_this_tick = 0usize;
-            let mut pending_closed: Vec<WindowId> = Vec::new();
-            while let Ok(out_ev) = pty_rx.try_recv() {
-                match out_ev {
-                    PtyOutputEvent::Output { id, bytes } => {
-                        let bytes_len = bytes.len();
-                        self.state.handle_pty_output(id, &bytes);
-                        pty_bytes_this_tick += bytes_len;
-                    }
-                    PtyOutputEvent::Closed { id } => {
-                        pending_closed.push(id);
-                    }
-                }
-                if pty_bytes_this_tick >= MAX_PTY_BYTES_PER_TICK {
-                    // Yield to timers/broadcasts, but immediately schedule another turn so
-                    // remaining queued PTY bytes do not wait for the next poll timeout.
-                    let _ = wake_tx.send(());
-                    break;
-                }
+            if self.state.should_shutdown() {
+                break;
+            }
+
+            let (pty_bytes_this_tick, more_pty_pending) =
+                self.state.drain_pty_outputs(MAX_PTY_BYTES_PER_TICK);
+            if more_pty_pending {
+                // Yield to timers/broadcasts, but immediately schedule another turn so
+                // remaining queued PTY bytes do not wait for the next poll timeout.
+                let _ = wake_tx.send(());
             }
             if pty_bytes_this_tick > 0 {
                 let ts = Instant::now();
                 pty_burst_started.get_or_insert(ts);
                 pty_last_output = Some(ts);
             }
-            for id in pending_closed {
-                self.state.handle_pty_closed(id);
-            }
 
             self.state.poll_children();
 
-            if self.state.should_shutdown() {
+            if self.state.should_shutdown() || SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -177,15 +189,15 @@ impl SessionDaemon {
             }
         }
 
+        self.running.store(false, Ordering::Release);
+        // Unblock the accept thread so its listener fd closes cleanly (important in tests too).
+        let _ = endpoint.try_connect();
+        let _ = accept_handle.join();
+
         self.state.shutdown_all();
     }
 
-    fn handle_client_event(
-        &mut self,
-        ev: ClientEvent,
-        pty_tx: &SyncSender<PtyOutputEvent>,
-        wake_tx: &Sender<()>,
-    ) {
+    fn handle_client_event(&mut self, ev: ClientEvent, wake_tx: &Sender<()>) {
         match ev {
             ClientEvent::Connected { client_id, tx } => {
                 self.state.connect_client(client_id, tx);
@@ -194,8 +206,7 @@ impl SessionDaemon {
                 self.state.disconnect_client(client_id);
             }
             ClientEvent::Command { client_id, msg } => {
-                self.state
-                    .handle_client_command(client_id, msg, pty_tx, wake_tx);
+                self.state.handle_client_command(client_id, msg, wake_tx);
             }
         }
     }
@@ -237,11 +248,11 @@ fn spawn_accept_loop(
     event_tx: Sender<ClientEvent>,
     wake_tx: Sender<()>,
     running: Arc<AtomicBool>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut next_client_id = 1u64;
         for conn in listener.incoming() {
-            if !running.load(Ordering::Relaxed) {
+            if !running.load(Ordering::Acquire) {
                 break;
             }
             let Ok(stream) = conn else {
@@ -254,7 +265,7 @@ fn spawn_accept_loop(
             next_client_id += 1;
             handle_client_stream(client_id, stream, event_tx.clone(), wake_tx.clone());
         }
-    });
+    })
 }
 
 fn handle_client_stream(
@@ -279,11 +290,15 @@ fn handle_client_stream(
 
     let write_stream = Arc::clone(&stream);
     let writer_outbox = outbox.clone();
+    let writer_event_tx = event_tx.clone();
+    let writer_wake_tx = wake_tx.clone();
     thread::spawn(move || {
         let mut w: &interprocess::local_socket::Stream = &write_stream;
         while let Some(msg) = writer_outbox.recv() {
             if write_frame(&mut w, &msg).is_err() {
                 writer_outbox.close();
+                let _ = writer_event_tx.send(ClientEvent::Disconnected { client_id });
+                let _ = writer_wake_tx.send(());
                 break;
             }
         }

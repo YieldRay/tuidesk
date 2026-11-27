@@ -3,9 +3,9 @@
 use super::ClientApp;
 use crate::client::dock::has_duplicate_titles;
 use crate::client::model::{
-    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, RenamePrompt,
+    ConfirmDialog, ConfirmTarget, MenuAction, MenuItem, MenuKind, MenuState, Modal, RenamePrompt,
 };
-use crate::client::text::{display_width, truncate_display_width};
+use crate::client::text::{display_width, single_line};
 use crate::protocol::{DOCK_HEIGHT, SnapSlot, SpaceId, SpaceSnapshot, WindowId};
 use ratatui::layout::Rect;
 
@@ -102,56 +102,36 @@ impl ClientApp {
         kind: MenuKind,
         items: Vec<MenuItem>,
         anchor: (u16, u16),
-        min_width: u16,
         area: Rect,
     ) {
-        let max_y = area.height.saturating_sub(DOCK_HEIGHT);
-        let width = MenuState::compute_width(&items, min_width)
-            .min(area.width.saturating_sub(2))
-            .max(12.min(area.width));
-        let height = MenuState::content_height(&items)
-            .min(max_y)
-            .max(3.min(max_y));
-        let max_x = area.width.saturating_sub(width);
-        let max_top = max_y.saturating_sub(height);
-        let (x, y) = if kind == MenuKind::Help {
-            (max_x / 2, max_top / 2)
-        } else {
-            (anchor.0.min(max_x), anchor.1.min(max_top))
-        };
-        self.menu = Some(MenuState {
+        let mut menu = MenuState {
             kind,
-            x,
-            y,
-            width,
-            height,
+            x: anchor.0,
+            y: anchor.1,
+            width: 0,
+            height: 0,
             scroll_offset: 0,
             items,
             selected: None,
-        });
+        };
+        menu.relayout(area);
+        self.set_modal(Modal::Menu(menu));
     }
 
-    fn open_dock_menu(
-        &mut self,
-        kind: MenuKind,
-        items: Vec<MenuItem>,
-        anchor_x: u16,
-        min_width: u16,
-        area: Rect,
-    ) {
+    fn open_dock_menu(&mut self, kind: MenuKind, items: Vec<MenuItem>, anchor_x: u16, area: Rect) {
         let height = MenuState::content_height(&items);
         let anchor = (anchor_x, area.height.saturating_sub(DOCK_HEIGHT + height));
-        self.open_menu(kind, items, anchor, min_width, area);
+        self.open_menu(kind, items, anchor, area);
     }
 
     pub(crate) fn open_main_menu(&mut self, area: Rect) {
         let items = self.session_menu_items();
-        self.open_dock_menu(MenuKind::Main, items, 1, 26, area);
+        self.open_dock_menu(MenuKind::Main, items, 1, area);
     }
 
     pub(crate) fn open_desktop_menu(&mut self, area: Rect, at: (u16, u16)) {
         let items = self.session_menu_items();
-        self.open_menu(MenuKind::Desktop, items, at, 26, area);
+        self.open_menu(MenuKind::Desktop, items, at, area);
     }
 
     pub(crate) fn open_shortcuts_help(&mut self, area: Rect) {
@@ -194,7 +174,7 @@ impl ClientApp {
         for (key, desc) in desktop_entries {
             items.push(format_row(key, desc));
         }
-        self.open_menu(MenuKind::Help, items, (0, 0), 46, area);
+        self.open_menu(MenuKind::Help, items, (0, 0), area);
     }
 
     pub(crate) fn open_space_menu(&mut self, id: SpaceId, area: Rect, anchor_x: u16) {
@@ -202,7 +182,7 @@ impl ClientApp {
             return;
         };
         let active = self.snapshot.active_space == id;
-        let mut items = vec![MenuItem::header(truncate_display_width(&space.name, 12))];
+        let mut items = vec![MenuItem::header(single_line(&space.name))];
         if !active {
             items.push(MenuItem::action(
                 "  Switch to this space",
@@ -229,19 +209,19 @@ impl ClientApp {
             items.push(MenuItem::action(label, MenuAction::CloseSpace(id)).danger());
         }
 
-        self.open_dock_menu(MenuKind::SpaceChip(id), items, anchor_x, 26, area);
+        self.open_dock_menu(MenuKind::SpaceChip(id), items, anchor_x, area);
     }
 
     pub(crate) fn open_rename_prompt(&mut self, id: SpaceId) {
         let Some(space) = self.space_by_id(id) else {
             return;
         };
-        self.rename = Some(RenamePrompt {
+        let buffer = space.name.clone();
+        self.set_modal(Modal::Rename(RenamePrompt {
             space: id,
-            buffer: space.name.clone(),
+            buffer,
             pristine: true,
-        });
-        self.menu = None;
+        }));
     }
 
     pub(crate) fn open_space_overflow_menu(&mut self, area: Rect, anchor_x: u16) {
@@ -254,16 +234,13 @@ impl ClientApp {
             self.snapshot.spaces.len()
         ))];
         for space in &self.snapshot.spaces {
-            let marker = if space.id == active_space {
-                "● "
-            } else if space.busy_count > 0 {
-                "◆ "
-            } else if space.alert_count > 0 {
-                "• "
-            } else {
-                "  "
-            };
-            let name = truncate_display_width(&space.name, 16);
+            let marker = picker_marker(
+                space.id == active_space,
+                false,
+                space.busy_count > 0,
+                space.alert_count > 0,
+            );
+            let name = single_line(&space.name);
             let label = if space.window_count > 0 {
                 format!("  {marker}{name} ({})", space.window_count)
             } else {
@@ -272,7 +249,7 @@ impl ClientApp {
             items.push(MenuItem::action(label, MenuAction::SwitchSpace(space.id)));
         }
 
-        self.open_dock_menu(MenuKind::SpaceOverflow, items, anchor_x, 22, area);
+        self.open_dock_menu(MenuKind::SpaceOverflow, items, anchor_x, area);
     }
 
     pub(crate) fn open_window_overflow_menu(&mut self, area: Rect, anchor_x: u16) {
@@ -286,18 +263,8 @@ impl ClientApp {
         let mut items = vec![MenuItem::header(format!("Windows ({})", windows.len()))];
         for win in windows {
             let is_focused = focused == Some(win.id) && !win.minimized;
-            let marker = if is_focused {
-                "● "
-            } else if win.minimized {
-                "○ "
-            } else if win.busy {
-                "◆ "
-            } else if win.has_alert {
-                "• "
-            } else {
-                "  "
-            };
-            let title = truncate_display_width(&win.title, 22);
+            let marker = picker_marker(is_focused, win.minimized, win.busy, win.has_alert);
+            let title = single_line(&win.title);
             let label = if duplicates {
                 format!("  {marker}#{} {title}", win.id)
             } else {
@@ -311,7 +278,7 @@ impl ClientApp {
             items.push(MenuItem::action(label, action));
         }
 
-        self.open_dock_menu(MenuKind::WindowOverflow, items, anchor_x, 24, area);
+        self.open_dock_menu(MenuKind::WindowOverflow, items, anchor_x, area);
     }
 
     fn window_context_items(&self, id: WindowId, include_header: bool) -> Option<Vec<MenuItem>> {
@@ -319,7 +286,7 @@ impl ClientApp {
         let indent = if include_header { "  " } else { "" };
         let mut items = Vec::new();
         if include_header {
-            items.push(MenuItem::header(truncate_display_width(&win.title, 24)));
+            items.push(MenuItem::header(single_line(&win.title)));
             if !win.minimized && self.snapshot.focused_window() != Some(id) {
                 items.push(MenuItem::action(
                     format!("{indent}Focus"),
@@ -376,14 +343,14 @@ impl ClientApp {
                 items.push(MenuItem::header("Move to space"));
                 for space in other_spaces {
                     items.push(MenuItem::action(
-                        format!("  {}", truncate_display_width(&space.name, 10)),
+                        format!("  {}", single_line(&space.name)),
                         MenuAction::MoveWindowToSpace(id, space.id),
                     ));
                 }
             } else {
                 for (idx, space) in other_spaces.into_iter().enumerate() {
                     let item = MenuItem::action(
-                        format!("Move to {}", truncate_display_width(&space.name, 10)),
+                        format!("Move to {}", single_line(&space.name)),
                         MenuAction::MoveWindowToSpace(id, space.id),
                     );
                     items.push(if idx == 0 {
@@ -408,7 +375,7 @@ impl ClientApp {
         let Some(items) = self.window_context_items(id, true) else {
             return;
         };
-        self.open_dock_menu(MenuKind::WindowPill(id), items, anchor_x, 24, area);
+        self.open_dock_menu(MenuKind::WindowPill(id), items, anchor_x, area);
     }
 
     /// Opens the window menu at the click point, one row lower so it hangs just
@@ -421,7 +388,6 @@ impl ClientApp {
             MenuKind::WindowTitle(id),
             items,
             (at.0, at.1.saturating_add(1)),
-            20,
             area,
         );
     }
@@ -430,46 +396,34 @@ impl ClientApp {
         let Some(win) = self.window(id) else {
             return;
         };
-        let width = 46.min(area.width.saturating_sub(4)).max(28.min(area.width));
-        let heading = format!(
-            "Close \"{}\"?",
-            truncate_display_width(&win.title, width.saturating_sub(10) as usize)
-        );
-        self.dialog = Some(ConfirmDialog::centered(
+        let heading = format!("Close \"{}\"?", single_line(&win.title));
+        self.set_modal(Modal::Dialog(ConfirmDialog::centered(
             ConfirmTarget::Window(id),
             heading,
             "Closing will terminate its running process.".to_string(),
             "Close Anyway",
-            46,
             area,
-        ));
-        self.menu = None;
+        )));
     }
 
     pub(crate) fn open_close_space_dialog(&mut self, id: SpaceId, area: Rect) {
         let Some(space) = self.space_by_id(id) else {
             return;
         };
-        let width = 46.min(area.width.saturating_sub(4)).max(28.min(area.width));
         let windows = space.window_count;
-        let heading = format!(
-            "Close space \"{}\"?",
-            truncate_display_width(&space.name, width.saturating_sub(16) as usize)
-        );
+        let heading = format!("Close space \"{}\"?", single_line(&space.name));
         let message = if windows == 1 {
             "This will close 1 window and its process.".to_string()
         } else {
             format!("This will close {windows} windows and their processes.")
         };
-        self.dialog = Some(ConfirmDialog::centered(
+        self.set_modal(Modal::Dialog(ConfirmDialog::centered(
             ConfirmTarget::Space(id),
             heading,
             message,
             "Close Anyway",
-            46,
             area,
-        ));
-        self.menu = None;
+        )));
     }
 
     pub(crate) fn open_quit_dialog(&mut self, area: Rect) {
@@ -486,28 +440,30 @@ impl ClientApp {
                 if windows == 1 { "" } else { "s" },
             )
         };
-        self.dialog = Some(ConfirmDialog::centered(
+        self.set_modal(Modal::Dialog(ConfirmDialog::centered(
             ConfirmTarget::QuitAll,
             "Quit tuidesk?".to_string(),
             message,
             "Quit Anyway",
-            52,
             area,
-        ));
-        self.menu = None;
+        )));
     }
 
     pub(crate) fn close_menu(&mut self) {
-        self.menu = None;
+        if matches!(self.modal, Some(Modal::Menu(_))) {
+            self.modal = None;
+        }
     }
 
     pub(crate) fn move_menu_selection(&mut self, delta: i32) {
-        let Some(menu) = &mut self.menu else { return };
+        let Some(menu) = self.modal_menu_mut() else {
+            return;
+        };
         let actionable: Vec<usize> = menu
             .items
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.enabled && i.action.is_some())
+            .filter(|(_, i)| i.is_action())
             .map(|(idx, _)| idx)
             .collect();
         if actionable.is_empty() {
@@ -535,21 +491,19 @@ impl ClientApp {
     }
 
     pub(crate) fn scroll_menu(&mut self, delta: isize) {
-        if let Some(menu) = &mut self.menu {
+        if let Some(menu) = self.modal_menu_mut() {
             menu.scroll_by(delta);
         }
     }
 
     pub(crate) fn select_menu_edge(&mut self, first: bool) {
-        let Some(menu) = &mut self.menu else { return };
+        let Some(menu) = self.modal_menu_mut() else {
+            return;
+        };
         let target = if first {
-            menu.items
-                .iter()
-                .position(|i| i.enabled && i.action.is_some())
+            menu.items.iter().position(MenuItem::is_action)
         } else {
-            menu.items
-                .iter()
-                .rposition(|i| i.enabled && i.action.is_some())
+            menu.items.iter().rposition(MenuItem::is_action)
         };
         if let Some(idx) = target {
             menu.selected = Some(idx);
@@ -560,8 +514,22 @@ impl ClientApp {
     }
 
     pub(crate) fn selected_action(&self) -> Option<MenuAction> {
-        let menu = self.menu.as_ref()?;
+        let menu = self.modal_menu()?;
         let sel = menu.selected?;
-        menu.items.get(sel).and_then(|i| i.action.clone())
+        menu.items.get(sel)?.action_ref().cloned()
+    }
+}
+
+fn picker_marker(active: bool, dimmed: bool, busy: bool, alert: bool) -> &'static str {
+    if active {
+        "● "
+    } else if dimmed {
+        "○ "
+    } else if busy {
+        "◆ "
+    } else if alert {
+        "• "
+    } else {
+        "  "
     }
 }

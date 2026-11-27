@@ -4,8 +4,9 @@ use super::draw_rounded_box;
 use crate::client::clipboard::PaneSelection;
 use crate::client::model::{
     ButtonStyle, ResizeEdges, button_cluster_span, button_columns, scrollback_badge_layout,
+    window_title_pill_layout,
 };
-use crate::client::text::{display_width, truncate_display_width};
+use crate::client::text::display_width;
 use crate::client::{ACCENT, CHROME_TOP, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
 use crate::protocol::{CellColor, DOCK_HEIGHT, RectDto, WindowSnapshot};
 use ratatui::buffer::Buffer;
@@ -53,7 +54,13 @@ pub(crate) fn render_window(
         highlight_resize_edges(buf, rect.x, rect.y, right, bottom, edges);
     }
 
-    render_window_controls(buf, win, rect, focused, hover, style);
+    let clipped_rect = RectDto {
+        x: rect.x,
+        y: rect.y,
+        width,
+        height,
+    };
+    render_window_controls(buf, win, clipped_rect, focused, hover, style);
     render_window_title_pill(buf, win, rect, right, width, focused, dragging, style);
     render_window_scrollback_badge(buf, desktop, win, rect, hover);
     render_window_cells(buf, win, rect, width, height, selection);
@@ -209,36 +216,12 @@ fn render_window_title_pill(
     dragging: bool,
     style: ButtonStyle,
 ) {
-    let pill_left = rect.x
-        + match style {
-            ButtonStyle::Mac if width >= 12 => 8,
-            _ => 2,
-        };
-    let pill_right = match style {
-        ButtonStyle::Windows if width >= 12 => right.saturating_sub(8),
-        _ => right.saturating_sub(2),
-    };
-    if pill_right <= pill_left + 7 {
+    let Some(pill) = window_title_pill_layout(win, rect.x, right, width, style) else {
         return;
-    }
-
-    let available = pill_right - pill_left;
-    let display_title = if win.exited {
-        match win.exit_code {
-            Some(code) if code != 0 => format!("{} [exit {}]", win.title, code),
-            _ => format!("{} [exited]", win.title),
-        }
-    } else {
-        win.title.clone()
     };
-    let title = truncate_display_width(&display_title, available.saturating_sub(4) as usize);
-    let body = format!(" {title} ");
-    let body_len = display_width(&body);
-    let total = body_len + 2;
-    let pill_x = match style {
-        ButtonStyle::Mac => pill_right.saturating_sub(total).max(pill_left),
-        ButtonStyle::Windows => pill_left,
-    };
+    let pill_x = pill.pill_x;
+    let body = &pill.body;
+    let body_len = pill.body_len;
 
     let cap_style = if dragging {
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
@@ -272,7 +255,7 @@ fn render_window_title_pill(
             c.reset();
         }
     }
-    buf.set_string(pill_x + 1, rect.y, &body, body_style);
+    buf.set_string(pill_x + 1, rect.y, body, body_style);
     if let Some(c) = buf.cell_mut((pill_x + 1 + body_len, rect.y)) {
         c.reset();
         c.set_symbol(&TITLE_CAP_RIGHT.to_string())
@@ -323,7 +306,9 @@ fn render_resize_dimensions_badge(buf: &mut Buffer, rect: RectDto, width: u16, h
     if inner_w == 0 || inner_h == 0 {
         return;
     }
-    let label = format!(" {inner_w}×{inner_h} ");
+    // Display the actual PTY size being committed even if the window is clipped against the edge.
+    let (pty_rows, pty_cols) = rect.inner_size();
+    let label = format!(" {pty_cols}×{pty_rows} ");
     let badge_w = display_width(&label);
     if badge_w > inner_w {
         return;
@@ -364,6 +349,17 @@ fn render_window_cells(
             if src.wide_continuation {
                 continue;
             }
+            let next_is_cont = c + 1 < win.cols
+                && win
+                    .cells
+                    .get(idx + 1)
+                    .is_some_and(|next| next.wide_continuation);
+            let sym = if src.text.is_empty() {
+                " "
+            } else {
+                src.text.as_str()
+            };
+            let is_wide = next_is_cont || display_width(sym) > 1;
             let dst_x = rect.x + 1 + c;
             let dst_y = rect.y + CHROME_TOP + r;
             let Some(dst) = buf.cell_mut((dst_x, dst_y)) else {
@@ -390,16 +386,20 @@ fn render_window_cells(
             if src.inverse {
                 modifier |= Modifier::REVERSED;
             }
-            if selection.is_some_and(|sel| sel.contains(c, r)) {
+            let selected = selection.is_some_and(|sel| {
+                sel.contains(c, r) || (is_wide && c + 1 < copy_cols && sel.contains(c + 1, r))
+            });
+            if selected {
                 modifier.toggle(Modifier::REVERSED);
             }
 
-            let sym = if src.text.is_empty() {
+            // Never let a 2-column glyph at the rightmost visible column bleed over the border `│`.
+            let rendered_sym = if is_wide && c + 1 >= copy_cols {
                 " "
             } else {
-                src.text.as_str()
+                sym
             };
-            dst.set_symbol(sym)
+            dst.set_symbol(rendered_sym)
                 .set_style(Style::default().fg(fg).bg(bg).add_modifier(modifier));
         }
     }

@@ -1,5 +1,5 @@
 use super::{
-    MockSink, blank_cells, draw_desktop, draw_dock, sample_snapshot, sample_window,
+    MockSink, blank_cells, draw_desktop, draw_dock, sample_snapshot, sample_window, send_mouse,
     two_space_snapshot,
 };
 use crate::client::app::ClientApp;
@@ -13,7 +13,7 @@ use crate::client::model::{
 use crate::client::render::render_window;
 use crate::client::{ACCENT, DOCK_MENU_LABEL, TITLE_CAP_LEFT, TITLE_CAP_RIGHT};
 use crate::protocol::{ClientMessage, RectDto, SpaceSnapshot, WindowId, WindowSnapshot};
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -44,24 +44,22 @@ fn spaces_filter_windows_and_render_dock_chips() {
         .unwrap();
     assert_eq!(
         app.hit_test(chip.x + 1, 35, area),
-        HitRegion::DockSpaceChip(2)
+        HitRegion::Dock(DockItemAction::Space(2))
     );
     let plus = app
         .dock_items()
         .iter()
         .find(|item| item.action == DockItemAction::NewSpace)
         .unwrap();
-    assert_eq!(app.hit_test(plus.x + 1, 35, area), HitRegion::DockNewSpace);
+    assert_eq!(
+        app.hit_test(plus.x + 1, 35, area),
+        HitRegion::Dock(DockItemAction::NewSpace)
+    );
 }
 
 #[test]
 fn button_layout_matches_the_host_platform() {
-    let rect = RectDto {
-        x: 2,
-        y: 1,
-        width: 40,
-        height: 12,
-    };
+    let rect = RectDto::new(2, 1, 40, 12);
 
     // macOS: close/minimize/maximize on the left.
     assert_eq!(button_columns(rect, ButtonStyle::Mac), Some((6, 8, 4)));
@@ -80,17 +78,7 @@ fn button_layout_matches_the_host_platform() {
 }
 
 fn render_title_row(style: ButtonStyle) -> String {
-    let mut win = sample_window(
-        9,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 50,
-            height: 10,
-        },
-        1,
-        false,
-    );
+    let mut win = sample_window(9, RectDto::new(0, 0, 50, 10), 1, false);
     win.title = "~/src".to_string();
     win.rows = 8;
     win.cols = 48;
@@ -159,33 +147,13 @@ fn clearing_a_covered_pill_produces_diff_cells() {
 #[test]
 fn a_higher_window_erases_the_lower_windows_title_pill() {
     let area = Rect::new(0, 0, 80, 24);
-    let mut lower = sample_window(
-        1,
-        RectDto {
-            x: 2,
-            y: 2,
-            width: 60,
-            height: 14,
-        },
-        1,
-        false,
-    );
+    let mut lower = sample_window(1, RectDto::new(2, 2, 60, 14), 1, false);
     lower.title = "lower".to_string();
     lower.rows = 12;
     lower.cols = 58;
     lower.cells = blank_cells(12, 58);
 
-    let mut upper = sample_window(
-        2,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 70,
-            height: 18,
-        },
-        2,
-        false,
-    );
+    let mut upper = sample_window(2, RectDto::new(0, 0, 70, 18), 2, false);
     upper.title = "upper".to_string();
     upper.rows = 16;
     upper.cols = 68;
@@ -231,33 +199,13 @@ fn a_higher_window_erases_the_lower_windows_title_pill() {
 #[test]
 fn overlapping_window_leaves_no_stale_modifiers() {
     let area = Rect::new(0, 0, 110, 40);
-    let mut lower = sample_window(
-        1,
-        RectDto {
-            x: 2,
-            y: 11,
-            width: 76,
-            height: 28,
-        },
-        1,
-        false,
-    );
+    let mut lower = sample_window(1, RectDto::new(2, 11, 76, 28), 1, false);
     lower.title = "~/projects/demo".to_string();
     lower.rows = 26;
     lower.cols = 74;
     lower.cells = blank_cells(26, 74);
 
-    let mut upper = sample_window(
-        2,
-        RectDto {
-            x: 5,
-            y: 1,
-            width: 76,
-            height: 28,
-        },
-        2,
-        false,
-    );
+    let mut upper = sample_window(2, RectDto::new(5, 1, 76, 28), 2, false);
     upper.title = "~/projects/demo".to_string();
     upper.rows = 26;
     upper.cols = 74;
@@ -342,12 +290,7 @@ fn control_glyphs_follow_the_platform_convention() {
 #[test]
 fn mac_traffic_lights_dim_when_unfocused_and_reveal_all_three_glyphs_on_cluster_hover() {
     let area = Rect::new(0, 0, 50, 12);
-    let rect = RectDto {
-        x: 0,
-        y: 0,
-        width: 50,
-        height: 12,
-    };
+    let rect = RectDto::new(0, 0, 50, 12);
     let win = sample_window(1, rect, 1, false);
     let (min_col, max_col, close_col) = button_columns(rect, ButtonStyle::Mac).unwrap();
 
@@ -407,17 +350,7 @@ fn mac_traffic_lights_dim_when_unfocused_and_reveal_all_three_glyphs_on_cluster_
 
 #[test]
 fn default_color_reverse_video_is_preserved() {
-    let mut win = sample_window(
-        1,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 8,
-        },
-        1,
-        false,
-    );
+    let mut win = sample_window(1, RectDto::new(0, 0, 30, 8), 1, false);
     win.rows = 6;
     win.cols = 28;
     let mut cells = blank_cells(6, 28);
@@ -450,17 +383,7 @@ fn default_color_reverse_video_is_preserved() {
 #[test]
 fn upper_window_border_does_not_inherit_lower_cell_attributes() {
     let area = Rect::new(0, 0, 80, 24);
-    let mut lower = sample_window(
-        1,
-        RectDto {
-            x: 2,
-            y: 2,
-            width: 60,
-            height: 14,
-        },
-        1,
-        false,
-    );
+    let mut lower = sample_window(1, RectDto::new(2, 2, 60, 14), 1, false);
     lower.rows = 12;
     lower.cols = 58;
     let mut cells = blank_cells(12, 58);
@@ -470,17 +393,7 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
     }
     lower.cells = cells;
 
-    let mut upper = sample_window(
-        2,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 70,
-            height: 18,
-        },
-        2,
-        false,
-    );
+    let mut upper = sample_window(2, RectDto::new(0, 0, 70, 18), 2, false);
     upper.rows = 16;
     upper.cols = 68;
     upper.cells = blank_cells(16, 68);
@@ -526,17 +439,7 @@ fn upper_window_border_does_not_inherit_lower_cell_attributes() {
 
 #[test]
 fn wide_unicode_titles_align_title_caps_and_dock_bounds() {
-    let mut win = sample_window(
-        1,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 10,
-        },
-        1,
-        false,
-    );
+    let mut win = sample_window(1, RectDto::new(0, 0, 40, 10), 1, false);
     win.title = "终端窗口".to_string(); // 4 chars, 8 display columns
     win.rows = 8;
     win.cols = 38;
@@ -575,33 +478,13 @@ fn wide_unicode_titles_align_title_caps_and_dock_bounds() {
 
 #[test]
 fn cached_cells_are_not_reused_when_window_dimensions_change() {
-    let mut win_v1 = sample_window(
-        1,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 10,
-        },
-        1,
-        false,
-    );
+    let mut win_v1 = sample_window(1, RectDto::new(0, 0, 30, 10), 1, false);
     win_v1.rows = 8;
     win_v1.cols = 28;
     win_v1.cells = blank_cells(8, 28);
     let mut app = ClientApp::new(sample_snapshot(vec![win_v1]));
 
-    let mut win_v2 = sample_window(
-        1,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 40,
-            height: 12,
-        },
-        1,
-        false,
-    );
+    let mut win_v2 = sample_window(1, RectDto::new(0, 0, 40, 12), 1, false);
     win_v2.rows = 10;
     win_v2.cols = 38;
     win_v2.cells = Vec::new();
@@ -616,17 +499,7 @@ fn cached_cells_are_not_reused_when_window_dimensions_change() {
 fn dock_labels_show_alert_marker_when_not_busy() {
     use crate::client::dock::{dock_label, space_chip_label};
 
-    let mut win = sample_window(
-        1,
-        RectDto {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 10,
-        },
-        1,
-        false,
-    );
+    let mut win = sample_window(1, RectDto::new(0, 0, 30, 10), 1, false);
     win.title = "zsh".to_string();
     assert_eq!(dock_label(&win, false), " zsh ");
 
@@ -666,17 +539,7 @@ fn title_caps_use_standard_box_drawing_glyphs() {
 #[test]
 fn scrollback_badge_renders_hovers_and_clicks_to_reset() {
     let area = Rect::new(0, 0, 120, 36);
-    let mut win = sample_window(
-        1,
-        RectDto {
-            x: 10,
-            y: 4,
-            width: 50,
-            height: 14,
-        },
-        1,
-        false,
-    );
+    let mut win = sample_window(1, RectDto::new(10, 4, 50, 14), 1, false);
     win.modes.scrollback = 42;
     win.modes.scrollback_len = 800;
     win.rows = 12;
@@ -724,13 +587,14 @@ fn scrollback_badge_renders_hovers_and_clicks_to_reset() {
 
     // Clicking the badge sends ResetScroll.
     let sink = MockSink::default();
-    let click = MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: start_x + 1,
-        row: badge_row,
-        modifiers: KeyModifiers::NONE,
-    };
-    app.handle_mouse_event(click, area, &sink).unwrap();
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        start_x + 1,
+        badge_row,
+        area,
+        &sink,
+    );
     let sent = sink.take();
     assert!(
         sent.contains(&ClientMessage::ResetScroll { id: 1 }),
@@ -740,17 +604,7 @@ fn scrollback_badge_renders_hovers_and_clicks_to_reset() {
 
 #[test]
 fn many_spaces_overflow_into_space_picker_without_crowding_windows() {
-    let mut snap = sample_snapshot(vec![sample_window(
-        1,
-        RectDto {
-            x: 2,
-            y: 1,
-            width: 30,
-            height: 10,
-        },
-        1,
-        false,
-    )]);
+    let mut snap = sample_snapshot(vec![sample_window(1, RectDto::new(2, 1, 30, 10), 1, false)]);
     snap.spaces = (1..=12u64)
         .map(|id| SpaceSnapshot {
             id,
@@ -805,29 +659,32 @@ fn many_spaces_overflow_into_space_picker_without_crowding_windows() {
     let bar_y = area.height - 1;
     assert_eq!(
         app.hit_test(space_overflow.0 + 1, bar_y, area),
-        HitRegion::DockSpaceOverflow
+        HitRegion::Dock(DockItemAction::SpaceOverflow(space_overflow.2))
     );
     assert_eq!(
         app.chrome_hover_target(area, Some((space_overflow.0 + 1, bar_y))),
-        Some(ChromeHoverTarget::DockSpaceOverflow)
+        Some(ChromeHoverTarget::Dock(DockItemAction::SpaceOverflow(
+            space_overflow.2
+        )))
     );
 
     let sink = MockSink::default();
-    app.handle_mouse_event(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: space_overflow.0 + 1,
-            row: bar_y,
-            modifiers: KeyModifiers::NONE,
-        },
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        space_overflow.0 + 1,
+        bar_y,
         area,
         &sink,
-    )
-    .unwrap();
+    );
 
     let menu = app.menu().expect("space overflow picker opened");
     assert_eq!(menu.kind, MenuKind::SpaceOverflow);
-    let actions: Vec<MenuAction> = menu.items.iter().filter_map(|i| i.action.clone()).collect();
+    let actions: Vec<MenuAction> = menu
+        .items
+        .iter()
+        .filter_map(|i| i.action_ref().cloned())
+        .collect();
     assert_eq!(actions.len(), 12);
     assert_eq!(actions[9], MenuAction::SwitchSpace(10));
     assert!(
@@ -851,17 +708,7 @@ fn many_spaces_overflow_into_space_picker_without_crowding_windows() {
 fn narrow_dock_shows_overflow_pill_and_opens_window_picker() {
     let windows: Vec<WindowSnapshot> = (1..=5)
         .map(|id| {
-            let mut w = sample_window(
-                id,
-                RectDto {
-                    x: 2,
-                    y: 1,
-                    width: 30,
-                    height: 10,
-                },
-                id,
-                id == 4,
-            );
+            let mut w = sample_window(id, RectDto::new(2, 1, 30, 10), id, id == 4);
             w.title = format!("shell-{id}");
             w.busy = id == 3;
             w
@@ -870,8 +717,9 @@ fn narrow_dock_shows_overflow_pill_and_opens_window_picker() {
     let mut snap = sample_snapshot(windows);
     snap.spaces[0].focused_window = Some(2);
 
-    // Menu (8) + divider (3) + space " 1 " (3) + gap (1) + plus (3) + divider (3) = 21.
-    // Each window pill " shell-N " is 9 cols + 1 gap; width 46 fits 2 pills + " +3 " (4 cols).
+    // Menu (3) + divider (3) + space " 1 " (3) + gap (1) + plus (3) + divider (3) = 16.
+    // Each window pill " shell-N " is 9 cols + 1 gap; the remaining 30 cols fit a few pills
+    // plus the overflow indicator.
     let narrow = Rect::new(0, 0, 46, 20);
     let mut app = ClientApp::new(snap);
     app.set_dock_items(layout_dock_items(&app.snapshot, narrow));
@@ -905,30 +753,33 @@ fn narrow_dock_shows_overflow_pill_and_opens_window_picker() {
     let bar_y = narrow.height - 1;
     assert_eq!(
         app.hit_test(overflow.0 + 1, bar_y, narrow),
-        HitRegion::DockWindowOverflow
+        HitRegion::Dock(DockItemAction::WindowOverflow(overflow.2))
     );
     assert_eq!(
         app.chrome_hover_target(narrow, Some((overflow.0 + 1, bar_y))),
-        Some(ChromeHoverTarget::DockWindowOverflow)
+        Some(ChromeHoverTarget::Dock(DockItemAction::WindowOverflow(
+            overflow.2
+        )))
     );
 
     // Left-clicking the overflow pill opens the window picker listing all 5 active-space windows.
     let sink = MockSink::default();
-    app.handle_mouse_event(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: overflow.0 + 1,
-            row: bar_y,
-            modifiers: KeyModifiers::NONE,
-        },
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        overflow.0 + 1,
+        bar_y,
         narrow,
         &sink,
-    )
-    .unwrap();
+    );
 
     let menu = app.menu().expect("overflow picker menu opened");
     assert_eq!(menu.kind, MenuKind::WindowOverflow);
-    let actions: Vec<MenuAction> = menu.items.iter().filter_map(|i| i.action.clone()).collect();
+    let actions: Vec<MenuAction> = menu
+        .items
+        .iter()
+        .filter_map(|i| i.action_ref().cloned())
+        .collect();
     assert_eq!(
         actions,
         vec![
@@ -960,21 +811,18 @@ fn narrow_dock_shows_overflow_pill_and_opens_window_picker() {
     let idx_4 = menu
         .items
         .iter()
-        .position(|i| i.action == Some(MenuAction::ShowWindow(4)))
+        .position(|i| i.action_ref() == Some(&MenuAction::ShowWindow(4)))
         .unwrap();
     let row_y = menu.visible_row_y(idx_4).unwrap();
     let click_x = menu.x + 2;
-    app.handle_mouse_event(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: click_x,
-            row: row_y,
-            modifiers: KeyModifiers::NONE,
-        },
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        click_x,
+        row_y,
         narrow,
         &sink,
-    )
-    .unwrap();
+    );
     assert!(app.menu().is_none());
     assert_eq!(
         sink.take(),
@@ -1056,4 +904,66 @@ fn dock_dividers_align_between_sections_without_overlapping_hit_boxes() {
         named_bar.contains("[work]"),
         "expected [work] badge for named session, got: {named_bar:?}"
     );
+}
+
+#[test]
+fn wide_char_at_right_edge_preserves_border_and_osc52_rejects_control_injection() {
+    use crate::client::clipboard::{
+        PaneSelection, extract_selected_text, word_bounds_at, write_osc52,
+    };
+
+    // OSC 52 rejects non-base64 bytes (escape injection or `?` clipboard query).
+    let mut out = Vec::new();
+    write_osc52(&mut out, "c", "aGVsbG8=").unwrap();
+    assert_eq!(out, b"\x1b]52;c;aGVsbG8=\x07");
+
+    let mut blocked = Vec::new();
+    write_osc52(&mut blocked, "c", "abc\x07\x1b]2;pwned").unwrap();
+    write_osc52(&mut blocked, "c", "?").unwrap();
+    assert!(blocked.is_empty());
+
+    // Wide glyph placed at the rightmost inner column must not overwrite the right border `│`.
+    let rect = RectDto {
+        x: 2,
+        y: 1,
+        width: 8, // inner_w = 6
+        height: 6,
+    };
+    let mut win = sample_window(1, rect, 1, false);
+    win.rows = 4;
+    win.cols = 6;
+    win.cells = blank_cells(4, 6);
+    // Row 0: "中" at col 0..=1, and another wide "文" at the last inner col 5.
+    win.cells[0].text = "中".into();
+    win.cells[1].text = String::new();
+    win.cells[1].wide_continuation = true;
+    win.cells[5].text = "文".into();
+
+    // Selecting starting from continuation cell (col 1) and double-clicking col 1 include "中".
+    assert_eq!(word_bounds_at(&win, 1, 0), Some((0, 1)));
+    let sel = PaneSelection {
+        window_id: 1,
+        anchor: (1, 0),
+        head: (1, 0),
+        active: false,
+    };
+    assert_eq!(extract_selected_text(&win, sel), "中");
+
+    let area = Rect::new(0, 0, 20, 10);
+    let mut buf = Buffer::empty(area);
+    render_window(
+        &mut buf,
+        area,
+        &win,
+        rect,
+        true,
+        false,
+        false,
+        None,
+        None,
+        None,
+        ButtonStyle::Mac,
+    );
+    assert_eq!(buf[(rect.x + rect.width - 1, rect.y + 1)].symbol(), "│");
+    assert_eq!(buf[(rect.x + 1 + 5, rect.y + 1)].symbol(), " ");
 }

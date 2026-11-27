@@ -56,12 +56,12 @@ The first launch opens a desktop with a single terminal window and a dock along 
 
 ### First Minute
 
-- **New window:** press `n` on the desktop, double-click empty desktop space, or pick a shell from `≡ Menu`.
+- **New window:** press `n` on the desktop, double-click empty desktop space, or pick a shell from the `≡` dock menu.
 - **Move, snap & maximize:** drag a title bar to move; drag to the left/right edge (half) or any corner (quarter) with a live dashed preview; double-click to maximize; dragging a maximized or snapped window away restores its pre-snap size under the cursor.
 - **Resize:** drag any border or corner — edges highlight on hover, flush borders between adjacent tiled windows resize together, the PTY resizes live, and a centered `cols×rows` badge shows the inner size.
-- **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right` / `Tile top` / `Tile bottom`, or open `≡ Menu` for `Tile master + stack`, `Tile grid`, and `Cascade`.
+- **Tile & arrange:** right-click a title bar or dock pill for `Tile left` / `Tile right` / `Tile top` / `Tile bottom`, or open the `≡` menu for `Tile master + stack`, `Tile grid`, and `Cascade`.
 - **Scrollback:** scroll inside any window to view history; click the bottom-right `↑ N/M` badge (or type) to jump back to live output.
-- **Menu & detach:** click `≡ Menu` (or right-click empty desktop space), press `m` / `Alt+Space` on the desktop, or use `Ctrl+B m` / `Ctrl+B d` inside a focused window.
+- **Menu & detach:** click the `≡` dock button (or right-click empty desktop space), press `m` / `Alt+Space` on the desktop, or use `Ctrl+B m` / `Ctrl+B d` inside a focused window.
 
 ## Features
 
@@ -95,10 +95,11 @@ A session holds any number of virtual desktops, each with its own windows, stack
 
 ### Bottom Dock & Scrollable Menus
 
-- Dock groups (`≡ Menu`, space chips, and active-space window pills) are separated by subtle `│` dividers, with a right-aligned `[session]` badge for named sessions when space permits.
+- Dock groups (the `≡` menu button, space chips, and active-space window pills) are separated by subtle `│` dividers, with a right-aligned `[session]` badge for named sessions when space permits.
+- Hovering the icon-only dock buttons (`≡`, `+`, and `+N`) shows their labels, and hovering a clipped dock pill, space chip, or window title reveals the full text in a tooltip after a short dwell; it prefers the space above the element and falls back below when the top edge is too close.
 - On narrow screens or with many spaces/windows, overflowing spaces and windows each collapse into a `+N` pill that opens a scrollable picker showing active/focused (`●`), hidden (`○`), busy (`◆`), and alert (`•`) states (while keeping the active space visible on the dock).
 - All menus scroll vertically on compact terminals (`▲`/`▼` indicators on the border) via mouse wheel or keyboard navigation.
-- `≡ Menu` discovers available shells automatically (`$SHELL`, `/etc/shells`, PowerShell, `cmd.exe`, WSL).
+- The `≡` menu discovers available shells automatically (`$SHELL`, `/etc/shells`, PowerShell, `cmd.exe`, WSL).
 
 ### Safe Window Lifecycle
 
@@ -119,7 +120,7 @@ A session holds any number of virtual desktops, each with its own windows, stack
 Focused windows forward normal keys and pastes straight to their PTY. By default, a tmux-style prefix key (`Ctrl+B`, configurable via `--prefix` or `TUIDESK_PREFIX`) arms window and space chords inside a focused window, showing `^B …` in the dock while waiting for the next key.
 
 - **Send literal prefix:** press the prefix key twice (e.g. `Ctrl+B Ctrl+B`) to send the raw control byte to the running application.
-- **Toggle raw passthrough:** press `Ctrl+B P`, toggle **Window shortcuts** in `≡ Menu`, or launch with `--prefix none` to pass every key directly to the focused window (`RAW` appears in the dock).
+- **Toggle raw passthrough:** press `Ctrl+B P`, toggle **Window shortcuts** in the `≡` menu, or launch with `--prefix none` to pass every key directly to the focused window (`RAW` appears in the dock).
 
 | Chord (after prefix) | Action |
 | --- | --- |

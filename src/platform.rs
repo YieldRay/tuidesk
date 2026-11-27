@@ -55,6 +55,12 @@ impl FileLock {
 /// Terminates a daemon process by PID when IPC shutdown cannot be delivered.
 #[cfg(unix)]
 pub fn terminate_process(pid: u32) -> std::io::Result<()> {
+    if pid <= 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to signal pid <= 1",
+        ));
+    }
     let pid_t = libc::pid_t::try_from(pid)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pid"))?;
     let rc = unsafe { libc::kill(pid_t, libc::SIGTERM) };
@@ -98,6 +104,7 @@ fn open_lock_file(path: &Path) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
         .with_context(|| format!("open lock file {}", path.display()))
@@ -106,30 +113,51 @@ fn open_lock_file(path: &Path) -> Result<File> {
 #[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::WouldBlock
-        || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-        || err.raw_os_error() == Some(libc::EAGAIN)
-    {
-        Ok(false)
-    } else {
-        Err(err)
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Ok(false);
+        }
+        return Err(err);
     }
 }
 
 #[cfg(unix)]
 fn unlock_file(file: &File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
     }
+}
+
+/// Byte offset locked on Windows so mandatory byte-range locking never blocks reading the PID
+/// text written at offset 0.
+#[cfg(windows)]
+const WINDOWS_LOCK_OFFSET: u32 = 0x1000;
+
+#[cfg(windows)]
+fn windows_lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
+    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = WINDOWS_LOCK_OFFSET;
+    overlapped
 }
 
 #[cfg(windows)]
@@ -139,9 +167,8 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     use windows_sys::Win32::Storage::FileSystem::{
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let mut overlapped = windows_lock_overlapped();
     let ok = unsafe {
         LockFileEx(
             file.as_raw_handle(),
@@ -167,9 +194,8 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
 fn unlock_file(file: &File) -> std::io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-    use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let mut overlapped = windows_lock_overlapped();
     let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
     if ok != 0 {
         Ok(())
@@ -251,7 +277,9 @@ pub fn default_state_dir() -> PathBuf {
             let trimmed = xdg.trim();
             if !trimmed.is_empty() {
                 let candidate = PathBuf::from(trimmed).join("tuidesk");
-                if candidate.to_string_lossy().len() < 72
+                // Encoded session keys are capped at 48 bytes (`encode_session_key`), plus
+                // `/` and `.sock` (6 bytes), leaving 45 bytes max to stay strictly under 100.
+                if candidate.to_string_lossy().len() <= 45
                     && std::fs::symlink_metadata(trimmed).is_ok_and(|m| {
                         m.is_dir() && {
                             use std::os::unix::fs::MetadataExt;
@@ -309,12 +337,18 @@ pub fn current_user_sid_string() -> std::io::Result<String> {
         return Err(std::io::Error::last_os_error());
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    let needed_bytes = needed as usize;
+    if needed_bytes < std::mem::size_of::<TOKEN_USER>() {
+        return Err(std::io::Error::other(
+            "GetTokenInformation returned undersized TOKEN_USER buffer",
+        ));
+    }
+    let mut words = vec![0usize; needed_bytes.div_ceil(std::mem::size_of::<usize>())];
     let ok = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
-            buf.as_mut_ptr().cast::<c_void>(),
+            words.as_mut_ptr().cast::<c_void>(),
             needed,
             &mut needed,
         )
@@ -323,7 +357,7 @@ pub fn current_user_sid_string() -> std::io::Result<String> {
         return Err(std::io::Error::last_os_error());
     }
 
-    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let token_user = unsafe { &*(words.as_ptr().cast::<TOKEN_USER>()) };
     let mut sid_wstr: *mut u16 = std::ptr::null_mut();
     let conv = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wstr) };
     if conv == 0 || sid_wstr.is_null() {
@@ -407,14 +441,18 @@ pub fn windows_parent_pids_with_children() -> std::collections::HashSet<u32> {
 pub fn verify_peer_credentials(stream: &interprocess::local_socket::Stream) -> std::io::Result<()> {
     use interprocess::local_socket::traits::StreamCommon;
     let creds = stream.peer_creds()?;
-    if let Some(peer_uid) = creds.euid() {
-        let my_uid = current_uid();
-        if peer_uid != my_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("rejected socket client from uid {peer_uid} (expected {my_uid})"),
-            ));
-        }
+    let Some(peer_uid) = creds.euid() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "rejected socket client: peer effective UID unavailable",
+        ));
+    };
+    let my_uid = current_uid();
+    if peer_uid != my_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("rejected socket client from uid {peer_uid} (expected {my_uid})"),
+        ));
     }
     Ok(())
 }

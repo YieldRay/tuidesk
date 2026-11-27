@@ -20,7 +20,7 @@ pub(crate) const CHROME_TOP: u16 = 1;
 pub(crate) const DOUBLE_CLICK_MS: u64 = 400;
 pub(crate) const PENDING_GRACE: Duration = Duration::from_millis(1200);
 /// Hamburger icon uses U+2261, which is present in far more fonts than U+2630.
-pub(crate) const DOCK_MENU_LABEL: &str = " ≡ Menu ";
+pub(crate) const DOCK_MENU_LABEL: &str = " ≡ ";
 /// Accent color taken from the terminal palette, so it works on light and dark themes.
 pub(crate) const ACCENT: Color = Color::Cyan;
 /// Standard box-drawing caps connecting smoothly into the `─` window border.

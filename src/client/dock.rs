@@ -2,46 +2,52 @@
 
 use crate::client::DOCK_MENU_LABEL;
 use crate::client::model::{DockItemAction, DockItemBounds};
-use crate::client::text::{display_width, truncate_display_width};
+use crate::client::text::{display_width, single_line, truncate_display_width};
 use crate::protocol::{SessionSnapshot, SpaceSnapshot, WindowSnapshot};
 use ratatui::layout::Rect;
 
-pub(crate) fn dock_label(win: &WindowSnapshot, duplicate_titles: bool) -> String {
-    let marker = if win.busy {
-        "◆ "
-    } else if win.has_alert {
-        "• "
+/// Columns of a window title kept in a dock pill before the label is clipped.
+pub(crate) const DOCK_TITLE_COLS: usize = 16;
+/// Columns of a space name kept in a dock chip before the label is clipped.
+pub(crate) const DOCK_SPACE_COLS: usize = 8;
+
+fn activity_badge(busy: bool, alert: bool) -> &'static str {
+    if busy {
+        "◆"
+    } else if alert {
+        "•"
     } else {
         ""
-    };
-    let title = truncate_display_width(&win.title, 16);
+    }
+}
+
+pub(crate) fn dock_label(win: &WindowSnapshot, duplicate_titles: bool) -> String {
+    let badge = activity_badge(win.busy, win.has_alert);
+    let sep = if badge.is_empty() { "" } else { " " };
+    let clean = single_line(&win.title);
+    let title = truncate_display_width(&clean, DOCK_TITLE_COLS);
     if duplicate_titles {
-        format!(" {marker}#{} {title} ", win.id)
+        format!(" {badge}{sep}#{} {title} ", win.id)
     } else {
-        format!(" {marker}{title} ")
+        format!(" {badge}{sep}{title} ")
     }
 }
 
 pub(crate) fn has_duplicate_titles(snapshot: &SessionSnapshot) -> bool {
-    let mut titles: Vec<&str> = snapshot
+    let mut titles: Vec<String> = snapshot
         .windows
         .iter()
         .filter(|w| w.space == snapshot.active_space)
-        .map(|w| w.title.as_str())
+        .map(|w| truncate_display_width(&single_line(&w.title), DOCK_TITLE_COLS))
         .collect();
     titles.sort_unstable();
     titles.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 pub(crate) fn space_chip_label(space: &SpaceSnapshot) -> String {
-    let name = truncate_display_width(&space.name, 8);
-    let badge = if space.busy_count > 0 {
-        "◆"
-    } else if space.alert_count > 0 {
-        "•"
-    } else {
-        ""
-    };
+    let clean = single_line(&space.name);
+    let name = truncate_display_width(&clean, DOCK_SPACE_COLS);
+    let badge = activity_badge(space.busy_count > 0, space.alert_count > 0);
     format!(" {badge}{name} ")
 }
 
@@ -163,6 +169,9 @@ fn select_visible_spaces(
         if total_needed <= budget {
             chosen.push(idx);
             used_chips_w = next_chips_w;
+        } else if idx == active_idx {
+            // Never let a shorter inactive space displace the active space on narrow docks.
+            break;
         }
     }
 

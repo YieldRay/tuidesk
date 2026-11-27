@@ -17,10 +17,28 @@ const SCROLLBACK_CAPACITY: usize = 2000;
 /// Per-window PTY input writer queue capacity (~4 MiB split into 16 KiB chunks).
 const PTY_INPUT_QUEUE_CAPACITY: usize = 256;
 const PTY_INPUT_CHUNK_SIZE: usize = 16 * 1024;
+/// Per-window bounded PTY output channel capacity (64 * 8 KiB = 512 KiB per window) so one
+/// flooding pane applies backpressure only to itself without starving other windows.
+const PTY_OUTPUT_WINDOW_QUEUE: usize = 64;
+/// Upper bound on terminal query replies queued from a single output chunk so a query storm
+/// cannot fill the input queue and drop user keystrokes (`Ctrl+C`).
+const MAX_PENDING_RESPONSES: usize = 64;
+/// Upper bound on a single OSC 52 payload forwarded over IPC (2 MiB base64 ≈ 1.5 MiB text).
+const MAX_OSC52_BYTES: usize = 2 * 1024 * 1024;
+/// Synchronized update (`CSI ? 2026 h`) auto-expires after this duration if an application crashes
+/// or resets the terminal without sending `CSI ? 2026 l`.
+const SYNC_UPDATE_STALE_AFTER: Duration = Duration::from_millis(250);
 
-pub(crate) enum PtyOutputEvent {
-    Output { id: WindowId, bytes: Vec<u8> },
-    Closed { id: WindowId },
+enum PtyChunk {
+    Output(Vec<u8>),
+    Closed,
+}
+
+pub(crate) struct OutputDrain {
+    pub(crate) bytes: usize,
+    pub(crate) hit_budget: bool,
+    pub(crate) metadata_changed: bool,
+    pub(crate) clipboard: Vec<(String, String)>,
 }
 
 pub(crate) struct VtCallbacks {
@@ -28,7 +46,7 @@ pub(crate) struct VtCallbacks {
     pub(crate) pending_responses: Vec<Vec<u8>>,
     pub(crate) pending_clipboard: Vec<(String, String)>,
     pub(crate) bell_rung: bool,
-    pub(crate) sync_update_active: bool,
+    pub(crate) sync_update_since: Option<Instant>,
 }
 
 impl vt100::Callbacks for VtCallbacks {
@@ -37,6 +55,9 @@ impl vt100::Callbacks for VtCallbacks {
     }
 
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, ty: &[u8], data: &[u8]) {
+        if data.len() > MAX_OSC52_BYTES {
+            return;
+        }
         if let (Ok(target), Ok(payload)) = (std::str::from_utf8(ty), std::str::from_utf8(data)) {
             let target = if target.is_empty() { "c" } else { target };
             self.pending_clipboard
@@ -64,26 +85,33 @@ impl vt100::Callbacks for VtCallbacks {
         &mut self,
         screen: &mut vt100::Screen,
         i1: Option<u8>,
-        _i2: Option<u8>,
+        i2: Option<u8>,
         params: &[&[u16]],
         c: char,
     ) {
-        if i1 == Some(b'?') && (c == 'h' || c == 'l') {
+        if i1 == Some(b'?') && i2.is_none() && (c == 'h' || c == 'l') {
             for param in params {
                 if param.first().copied() == Some(2026) {
-                    self.sync_update_active = c == 'h';
+                    self.sync_update_since = (c == 'h').then(Instant::now);
                 }
             }
-        } else if c == 'n' && i1.is_none() {
+        } else if c == 'n' && i1.is_none() && i2.is_none() {
             let code = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-            if code == 5 {
-                self.pending_responses.push(b"\x1b[0n".to_vec());
-            } else if code == 6 {
-                let (row, col) = screen.cursor_position();
-                let resp = format!("\x1b[{};{}R", row + 1, col + 1);
-                self.pending_responses.push(resp.into_bytes());
+            if self.pending_responses.len() < MAX_PENDING_RESPONSES {
+                if code == 5 {
+                    self.pending_responses.push(b"\x1b[0n".to_vec());
+                } else if code == 6 {
+                    let (row, col) = screen.cursor_position();
+                    let resp = format!("\x1b[{};{}R", row + 1, col + 1);
+                    self.pending_responses.push(resp.into_bytes());
+                }
             }
-        } else if c == 'c' && i1.is_none() {
+        } else if c == 'c'
+            && i1.is_none()
+            && i2.is_none()
+            && (params.is_empty() || params == [&[0u16][..]])
+            && self.pending_responses.len() < MAX_PENDING_RESPONSES
+        {
             self.pending_responses.push(b"\x1b[?1;2c".to_vec());
         }
     }
@@ -108,6 +136,7 @@ pub(crate) struct ManagedWindow {
     parser: vt100::Parser<VtCallbacks>,
     master: Box<dyn MasterPty + Send>,
     input_tx: SyncSender<Vec<u8>>,
+    output_rx: mpsc::Receiver<PtyChunk>,
     child: Box<dyn Child + Send + Sync>,
     last_screen_hash: Option<u64>,
     last_modes: Option<TerminalModes>,
@@ -123,7 +152,6 @@ impl ManagedWindow {
         shell_path: Option<&str>,
         available_shells: &[ShellInfo],
         cwd: Option<&str>,
-        pty_tx: &SyncSender<PtyOutputEvent>,
         wake_tx: &Sender<()>,
     ) -> Result<Self> {
         let (rows, cols) = rect.inner_size();
@@ -135,21 +163,24 @@ impl ManagedWindow {
             pixel_height: 0,
         })?;
 
+        // Acquire master reader/writer before spawning so a failure here cannot leak a child.
+        let reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+
         let (shell_cmd, title) = build_shell_command(shell_path, available_shells, cwd);
         let child = pair.slave.spawn_command(shell_cmd)?;
         drop(pair.slave);
 
-        let reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
         let input_tx = spawn_pty_writer(writer);
-        spawn_pty_reader(id, reader, pty_tx.clone(), wake_tx.clone());
+        let (output_tx, output_rx) = mpsc::sync_channel::<PtyChunk>(PTY_OUTPUT_WINDOW_QUEUE);
+        spawn_pty_reader(reader, output_tx, wake_tx.clone());
 
         let callbacks = VtCallbacks {
             title: None,
             pending_responses: Vec::new(),
             pending_clipboard: Vec::new(),
             bell_rung: false,
-            sync_update_active: false,
+            sync_update_since: None,
         };
         let nz_rows = NonZeroU16::new(rows.max(1)).unwrap_or(NonZeroU16::MIN);
         let nz_cols = NonZeroU16::new(cols.max(1)).unwrap_or(NonZeroU16::MIN);
@@ -175,6 +206,7 @@ impl ManagedWindow {
             parser,
             master: pair.master,
             input_tx,
+            output_rx,
             child,
             last_screen_hash: None,
             last_modes: None,
@@ -197,7 +229,10 @@ impl ManagedWindow {
         self.space == space && !self.minimized
     }
 
-    #[cfg(windows)]
+    pub(crate) fn is_exited(&self) -> bool {
+        self.exited
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         !self.exited
     }
@@ -210,7 +245,10 @@ impl ManagedWindow {
         if self.exited {
             self.exit_code == Some(0) && self.exited_at.is_some_and(|at| at.elapsed() >= delay)
         } else {
-            self.pty_closed_at.is_some_and(|at| at.elapsed() >= delay)
+            // Give a process that closed its PTY slightly longer to exit so non-zero failures
+            // are observed before closing the window.
+            self.pty_closed_at
+                .is_some_and(|at| at.elapsed() >= delay.saturating_mul(2))
         }
     }
 
@@ -334,8 +372,12 @@ impl ManagedWindow {
     }
 
     pub(crate) fn scroll_by(&mut self, delta: i32) {
-        let cur = self.parser.screen().scrollback() as i32;
-        let next = (cur + delta).max(0) as usize;
+        let cur = self.parser.screen().scrollback();
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize)
+        } else {
+            cur.saturating_sub(delta.unsigned_abs() as usize)
+        };
         self.parser.screen_mut().set_scrollback(next);
     }
 
@@ -347,7 +389,7 @@ impl ManagedWindow {
         true
     }
 
-    pub(crate) fn mark_pty_closed(&mut self) -> bool {
+    fn mark_pty_closed(&mut self) -> bool {
         let newly_exited = self.check_child_exit();
         if self.pty_closed_at.is_none() {
             self.pty_closed_at = Some(Instant::now());
@@ -358,6 +400,7 @@ impl ManagedWindow {
     pub(crate) fn poll_status(
         &mut self,
         is_active_focused: bool,
+        #[cfg(not(windows))] probe_busy: bool,
         #[cfg(windows)] windows_parents: Option<&std::collections::HashSet<u32>>,
     ) -> bool {
         let mut changed = self.check_child_exit();
@@ -370,9 +413,11 @@ impl ManagedWindow {
             None => false,
         };
         #[cfg(not(windows))]
-        let busy_changed = {
+        let busy_changed = if probe_busy {
             let busy = !self.exited && self.probe_foreground_job();
             self.apply_busy_state(busy, is_active_focused)
+        } else {
+            false
         };
         if busy_changed {
             changed = true;
@@ -380,9 +425,50 @@ impl ManagedWindow {
         changed
     }
 
+    /// Drains up to `max_bytes` from this window's private PTY output queue so one noisy pane
+    /// can never starve or block other windows.
+    pub(crate) fn drain_output(
+        &mut self,
+        max_bytes: usize,
+        is_active_focused: bool,
+    ) -> OutputDrain {
+        let mut bytes = 0usize;
+        let mut hit_budget = false;
+        let mut metadata_changed = false;
+        let mut clipboard = Vec::new();
+        let mut closed = false;
+
+        while let Ok(chunk) = self.output_rx.try_recv() {
+            match chunk {
+                PtyChunk::Output(data) => {
+                    bytes = bytes.saturating_add(data.len());
+                    let (meta, mut clip) = self.process_output(&data, is_active_focused);
+                    metadata_changed |= meta;
+                    clipboard.append(&mut clip);
+                    if bytes >= max_bytes {
+                        hit_budget = true;
+                        break;
+                    }
+                }
+                PtyChunk::Closed => {
+                    closed = true;
+                }
+            }
+        }
+        if closed && self.mark_pty_closed() {
+            metadata_changed = true;
+        }
+        OutputDrain {
+            bytes,
+            hit_budget,
+            metadata_changed,
+            clipboard,
+        }
+    }
+
     /// Processes incoming PTY bytes, sends back any terminal query responses (DSR/DA), raises an
     /// alert if the bell rang while unfocused, and returns `(metadata_changed, osc52_payloads)`.
-    pub(crate) fn process_output(
+    fn process_output(
         &mut self,
         bytes: &[u8],
         is_active_focused: bool,
@@ -410,7 +496,12 @@ impl ManagedWindow {
     }
 
     pub(crate) fn sync_update_active(&self) -> bool {
-        self.parser.callbacks().sync_update_active
+        !self.exited
+            && self
+                .parser
+                .callbacks()
+                .sync_update_since
+                .is_some_and(|since| since.elapsed() < SYNC_UPDATE_STALE_AFTER)
     }
 
     /// Applies the newly probed foreground-job state, raising an alert when an unfocused window
@@ -437,6 +528,7 @@ impl ManagedWindow {
             self.busy = false;
             self.exit_code = Some(status.exit_code() as i32);
             self.exited_at = Some(Instant::now());
+            self.parser.callbacks_mut().sync_update_since = None;
             return true;
         }
         false
@@ -481,24 +573,9 @@ impl ManagedWindow {
         true
     }
 
-    /// Builds a snapshot and returns `(snapshot, visual_changed)`. `force_cells` includes the
-    /// terminal grid even when the screen is unchanged since the previous broadcast.
-    pub(crate) fn snapshot(
-        &mut self,
-        force_cells: bool,
-        include_cells: bool,
-        is_active_focused: bool,
-    ) -> (WindowSnapshot, bool) {
-        if is_active_focused && !self.minimized && self.has_alert {
-            self.has_alert = false;
-        }
-        let screen = self.parser.screen();
-        let (rows_nz, cols_nz) = screen.size();
-        let rows = rows_nz.get();
-        let cols = cols_nz.get();
-
+    fn extract_modes(screen: &vt100::Screen) -> TerminalModes {
         let (cursor_row, cursor_col) = screen.cursor_position();
-        let modes = TerminalModes {
+        TerminalModes {
             cursor_row,
             cursor_col,
             cursor_style: match screen.cursor_style() {
@@ -528,7 +605,69 @@ impl ManagedWindow {
             },
             scrollback: screen.scrollback(),
             scrollback_len: screen.scrollback_len(),
+        }
+    }
+
+    fn build_snapshot(
+        &self,
+        rows: u16,
+        cols: u16,
+        cells: Vec<CellSnapshot>,
+        modes: TerminalModes,
+    ) -> WindowSnapshot {
+        WindowSnapshot {
+            id: self.id,
+            space: self.space,
+            title: self.title.clone(),
+            rect: self.rect,
+            restore_rect: self.restore_rect,
+            snap: self.snap,
+            minimized: self.minimized,
+            maximized: self.maximized,
+            z_order: self.z_order,
+            exited: self.exited,
+            exit_code: self.exit_code,
+            busy: self.busy,
+            has_alert: self.has_alert,
+            rows,
+            cols,
+            cells,
+            modes,
+        }
+    }
+
+    /// Builds a read-only snapshot without mutating delta-elision hashes or alert flags.
+    /// Used for one-off `RequestSnapshot` probes so they never drop updates for attached clients.
+    pub(crate) fn readonly_snapshot(&self, include_cells: bool) -> WindowSnapshot {
+        let screen = self.parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let modes = Self::extract_modes(screen);
+        let cells = if include_cells {
+            extract_screen_cells(rows, cols, screen)
+        } else {
+            Vec::new()
         };
+        self.build_snapshot(rows, cols, cells, modes)
+    }
+
+    /// Builds a snapshot and returns `(snapshot, visual_changed)`. `force_cells` includes the
+    /// terminal grid even when the screen is unchanged since the previous broadcast.
+    pub(crate) fn snapshot(
+        &mut self,
+        force_cells: bool,
+        include_cells: bool,
+        is_active_focused: bool,
+    ) -> (WindowSnapshot, bool) {
+        if is_active_focused && !self.minimized && self.has_alert {
+            self.has_alert = false;
+        }
+        let screen = self.parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let rows = rows_nz.get();
+        let cols = cols_nz.get();
+        let modes = Self::extract_modes(screen);
 
         let modes_changed = include_cells && self.last_modes.as_ref() != Some(&modes);
         self.last_modes = Some(modes.clone());
@@ -549,25 +688,7 @@ impl ManagedWindow {
         };
 
         (
-            WindowSnapshot {
-                id: self.id,
-                space: self.space,
-                title: self.title.clone(),
-                rect: self.rect,
-                restore_rect: self.restore_rect,
-                snap: self.snap,
-                minimized: self.minimized,
-                maximized: self.maximized,
-                z_order: self.z_order,
-                exited: self.exited,
-                exit_code: self.exit_code,
-                busy: self.busy,
-                has_alert: self.has_alert,
-                rows,
-                cols,
-                cells,
-                modes,
-            },
+            self.build_snapshot(rows, cols, cells, modes),
             screen_changed || modes_changed,
         )
     }
@@ -591,29 +712,32 @@ impl ManagedWindow {
     /// are reaped before the daemon exits).
     pub(crate) fn terminate_sync(mut self) {
         drop(self.input_tx);
+        drop(self.output_rx);
         drop(self.master);
         terminate_child(&mut self.child);
     }
 
     /// Closes PTY handles immediately and escalates signals on a background thread so closing
     /// busy windows or populated spaces never stalls the daemon event loop.
-    pub(crate) fn terminate_async(self) {
+    pub(crate) fn terminate_async(self) -> Option<thread::JoinHandle<()>> {
         drop(self.input_tx);
+        drop(self.output_rx);
         drop(self.master);
         let mut child = self.child;
         if let Ok(Some(_)) = child.try_wait() {
-            return;
+            return None;
         }
-        thread::spawn(move || {
+        Some(thread::spawn(move || {
             terminate_child(&mut child);
-        });
+        }))
     }
 
     /// Closes PTY handles and reaps a child that already exited cleanly.
-    pub(crate) fn reap_exited(self) {
+    pub(crate) fn reap_exited(self) -> Option<thread::JoinHandle<()>> {
         drop(self.input_tx);
+        drop(self.output_rx);
         drop(self.master);
-        reap_exited_child(self.child);
+        reap_exited_child(self.child)
     }
 }
 
@@ -637,9 +761,8 @@ fn spawn_pty_writer(mut writer: Box<dyn Write + Send>) -> SyncSender<Vec<u8>> {
 }
 
 fn spawn_pty_reader(
-    id: WindowId,
     mut reader: Box<dyn Read + Send>,
-    out_tx: SyncSender<PtyOutputEvent>,
+    out_tx: SyncSender<PtyChunk>,
     wake_tx: Sender<()>,
 ) {
     thread::spawn(move || {
@@ -647,27 +770,21 @@ fn spawn_pty_reader(
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
-                    let _ = out_tx.send(PtyOutputEvent::Closed { id });
+                    let _ = out_tx.send(PtyChunk::Closed);
                     let _ = wake_tx.send(());
                     break;
                 }
                 Ok(n) => {
-                    // Bounded `sync_channel` applies natural backpressure to the PTY slave when
-                    // a child floods stdout (`yes`), preventing unbounded daemon memory growth.
-                    if out_tx
-                        .send(PtyOutputEvent::Output {
-                            id,
-                            bytes: buf[..n].to_vec(),
-                        })
-                        .is_err()
-                    {
+                    // Per-window bounded `sync_channel` applies backpressure only to this
+                    // window's PTY slave when it floods stdout (`yes`).
+                    if out_tx.send(PtyChunk::Output(buf[..n].to_vec())).is_err() {
                         break;
                     }
                     let _ = wake_tx.send(());
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    let _ = out_tx.send(PtyOutputEvent::Closed { id });
+                    let _ = out_tx.send(PtyChunk::Closed);
                     let _ = wake_tx.send(());
                     break;
                 }
@@ -678,8 +795,9 @@ fn spawn_pty_reader(
 
 #[inline]
 fn hash_mix(value: u64, hash: &mut u64) {
-    *hash ^= value;
-    *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    *hash ^= value ^ (value >> 32);
+    *hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    *hash ^= *hash >> 30;
 }
 
 #[inline]
@@ -764,8 +882,8 @@ fn extract_screen_cells(rows: u16, cols: u16, screen: &vt100::Screen) -> Vec<Cel
     let mut cells = Vec::with_capacity(rows as usize * cols as usize);
     for r in 0..rows {
         for c in 0..cols {
-            if let Some(cell) = screen.cell(r, c) {
-                cells.push(CellSnapshot {
+            let cell = match screen.cell(r, c) {
+                Some(cell) => CellSnapshot {
                     text: cell.contents().to_string(),
                     fg: map_vt_color(cell.fgcolor()),
                     bg: map_vt_color(cell.bgcolor()),
@@ -775,20 +893,10 @@ fn extract_screen_cells(rows: u16, cols: u16, screen: &vt100::Screen) -> Vec<Cel
                     underline: cell.underline(),
                     inverse: cell.inverse(),
                     wide_continuation: cell.is_wide_continuation(),
-                });
-            } else {
-                cells.push(CellSnapshot {
-                    text: String::new(),
-                    fg: CellColor::Default,
-                    bg: CellColor::Default,
-                    bold: false,
-                    dim: false,
-                    italic: false,
-                    underline: false,
-                    inverse: false,
-                    wide_continuation: false,
-                });
-            }
+                },
+                None => CellSnapshot::default(),
+            };
+            cells.push(cell);
         }
     }
     cells
@@ -821,8 +929,11 @@ fn terminate_child(child: &mut Box<dyn Child + Send + Sync>) {
         return;
     }
     #[cfg(unix)]
-    if let Some(pid) = child.process_id() {
-        let pgid = -(pid as libc::pid_t);
+    let signaled_group = if let Some(pid) = child.process_id()
+        && pid > 1
+        && let Ok(pid_t) = libc::pid_t::try_from(pid)
+    {
+        let pgid = -pid_t;
         // portable-pty makes the child a session/process-group leader. Sending SIGHUP to `-pid`
         // reaches the whole process group; if anything traps HUP, follow up with SIGTERM/SIGKILL.
         unsafe {
@@ -848,26 +959,34 @@ fn terminate_child(child: &mut Box<dyn Child + Send + Sync>) {
         unsafe {
             libc::kill(pgid, libc::SIGKILL);
         }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let signaled_group = false;
+
+    if !signaled_group {
+        let _ = child.kill();
     }
-    let _ = child.kill();
     let _ = child.wait();
 }
 
 /// Reaps a child whose PTY closed cleanly, avoiding zombie accumulation without blocking forever
 /// if a background job still lingers briefly.
-fn reap_exited_child(mut child: Box<dyn Child + Send + Sync>) {
+fn reap_exited_child(mut child: Box<dyn Child + Send + Sync>) -> Option<thread::JoinHandle<()>> {
     if let Ok(Some(_)) = child.try_wait() {
-        return;
+        return None;
     }
-    thread::spawn(move || {
+    Some(thread::spawn(move || {
         for _ in 0..25 {
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => return,
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
             }
         }
-        let _ = child.wait();
-    });
+        terminate_child(&mut child);
+    }))
 }
 
 fn map_vt_color(color: vt100::Color) -> CellColor {

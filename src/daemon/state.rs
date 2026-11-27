@@ -1,7 +1,7 @@
 //! Session state: virtual spaces, managed windows, client subscriptions, and snapshot publishing.
 
 use crate::daemon::shell::discover_system_shells;
-use crate::daemon::window::{ManagedWindow, PtyOutputEvent};
+use crate::daemon::window::ManagedWindow;
 use crate::protocol::{
     ClientMessage, DOCK_HEIGHT, MIN_DESKTOP_COLS, MIN_DESKTOP_ROWS, MIN_WINDOW_HEIGHT, RectDto,
     ServerMessage, SessionSnapshot, ShellInfo, SnapSlot, SpaceId, SpaceSnapshot, WindowId,
@@ -9,11 +9,14 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Upper bound on queued non-snapshot control messages per client so a slow or wedged client
+/// cannot accumulate unbounded OSC 52 clipboard payloads in daemon memory.
+const MAX_OUTBOX_CONTROL: usize = 64;
 
 #[derive(Default)]
 struct OutboxInner {
@@ -65,7 +68,21 @@ impl ClientOutbox {
                 }
                 state.latest_snapshot = Some(incoming);
             }
-            other => state.control.push_back(other),
+            other => {
+                if state.control.len() >= MAX_OUTBOX_CONTROL {
+                    // Evict the oldest clipboard event rather than dropping errors/shutdowns.
+                    if let Some(pos) = state
+                        .control
+                        .iter()
+                        .position(|m| matches!(m, ServerMessage::CopyToClipboard { .. }))
+                    {
+                        state.control.remove(pos);
+                    } else if matches!(other, ServerMessage::CopyToClipboard { .. }) {
+                        return true;
+                    }
+                }
+                state.control.push_back(other);
+            }
         }
         cvar.notify_one();
         true
@@ -129,8 +146,8 @@ pub(crate) struct SessionState {
     metadata_dirty: bool,
     needs_full_broadcast: bool,
     shutdown: bool,
-    #[cfg(windows)]
     last_busy_poll: Option<Instant>,
+    pending_terminations: Vec<thread::JoinHandle<()>>,
 }
 
 impl SessionState {
@@ -155,8 +172,8 @@ impl SessionState {
             metadata_dirty: true,
             needs_full_broadcast: true,
             shutdown: false,
-            #[cfg(windows)]
             last_busy_poll: None,
+            pending_terminations: Vec::new(),
         }
     }
 
@@ -210,39 +227,67 @@ impl SessionState {
         for win in self.windows.drain(..) {
             win.terminate_sync();
         }
+        for handle in self.pending_terminations.drain(..) {
+            let _ = handle.join();
+        }
     }
 
-    pub(crate) fn handle_pty_output(&mut self, id: WindowId, bytes: &[u8]) {
-        let is_active_focused = self.active_focused_window_id() == Some(id);
-        let Some((metadata_changed, clipboard_events)) = self
-            .window_mut(id)
-            .map(|win| win.process_output(bytes, is_active_focused))
-        else {
-            return;
-        };
-        if metadata_changed {
-            self.metadata_dirty = true;
+    fn track_termination(&mut self, handle: Option<thread::JoinHandle<()>>) {
+        self.pending_terminations.retain(|h| !h.is_finished());
+        if let Some(handle) = handle {
+            self.pending_terminations.push(handle);
         }
-        self.dirty = true;
+    }
+
+    /// Drains queued output fairly across every window up to `max_bytes_total`, returning
+    /// `(bytes_processed, more_pending)` so one noisy pane cannot starve other windows.
+    pub(crate) fn drain_pty_outputs(&mut self, max_bytes_total: usize) -> (usize, bool) {
+        let count = self.windows.len();
+        if count == 0 {
+            return (0, false);
+        }
+        let active_focused = self.active_focused_window_id();
+        let per_window_budget = (max_bytes_total / count).max(16 * 1024);
+        let mut total_bytes = 0usize;
+        let mut more_pending = false;
+        let mut any_metadata_changed = false;
+        let mut clipboard_events = Vec::new();
+
+        for win in &mut self.windows {
+            let remaining = max_bytes_total.saturating_sub(total_bytes);
+            if remaining == 0 {
+                more_pending = true;
+                break;
+            }
+            let budget = per_window_budget.min(remaining);
+            let focused = active_focused == Some(win.id());
+            let drain = win.drain_output(budget, focused);
+            if drain.bytes > 0 {
+                total_bytes = total_bytes.saturating_add(drain.bytes);
+                self.dirty = true;
+            }
+            if drain.metadata_changed {
+                any_metadata_changed = true;
+            }
+            if drain.hit_budget {
+                more_pending = true;
+            }
+            clipboard_events.extend(drain.clipboard);
+        }
+
+        if any_metadata_changed {
+            self.mark_metadata_dirty();
+        }
         for (target, data) in clipboard_events {
             self.broadcast_clipboard(target, data);
         }
-    }
-
-    /// Handles PTY reader EOF for a window without blindly dropping non-zero failures.
-    pub(crate) fn handle_pty_closed(&mut self, id: WindowId) {
-        if let Some(win) = self.window_mut(id)
-            && win.mark_pty_closed()
-        {
-            self.mark_metadata_dirty();
-        }
+        (total_bytes, more_pending)
     }
 
     pub(crate) fn handle_client_command(
         &mut self,
         client_id: u64,
         msg: ClientMessage,
-        pty_tx: &SyncSender<PtyOutputEvent>,
         wake_tx: &Sender<()>,
     ) {
         match msg {
@@ -258,7 +303,13 @@ impl SessionState {
                     conn.cwd = cwd.clone();
                 }
                 if self.windows.is_empty() {
-                    let _ = self.create_window(None, None, None, cwd, pty_tx, wake_tx);
+                    if let Err(err) = self.create_window(None, None, None, cwd, wake_tx)
+                        && let Some(conn) = self.clients.get(&client_id)
+                    {
+                        let _ = conn.tx.send(ServerMessage::Error(format!(
+                            "Failed to create initial terminal window: {err}"
+                        )));
+                    }
                 } else {
                     let active = self.active_space;
                     self.fit_windows_to_desktop(Some(active));
@@ -287,7 +338,7 @@ impl SessionState {
                         .and_then(|conn| conn.cwd.clone())
                 });
                 if let Err(err) =
-                    self.create_window(rect, shell_path, space, effective_cwd, pty_tx, wake_tx)
+                    self.create_window(rect, shell_path, space, effective_cwd, wake_tx)
                     && let Some(conn) = self.clients.get(&client_id)
                 {
                     let _ = conn.tx.send(ServerMessage::Error(format!(
@@ -343,13 +394,6 @@ impl SessionState {
                 }
             }
             ClientMessage::RequestSnapshot => {
-                let no_other_attached = !self
-                    .clients
-                    .iter()
-                    .any(|(&id, c)| id != client_id && c.attached);
-                if no_other_attached {
-                    self.needs_full_broadcast = true;
-                }
                 self.send_snapshot_to_client(client_id);
             }
             ClientMessage::ShutdownDaemon => {
@@ -360,28 +404,8 @@ impl SessionState {
 
     // -- snapshots & broadcasting -------------------------------------------
 
-    fn snapshot(&mut self, force_cells: bool) -> (SessionSnapshot, bool) {
-        let active = self.active_space;
-        let active_focused = self.active_focused_window_id();
-        let mut any_visual_changed = false;
-        let mut windows: Vec<WindowSnapshot> = self
-            .windows
-            .iter_mut()
-            .map(|w| {
-                // Cells are only shipped for the visible space; the client keeps its
-                // cached grid for everything else and a switch forces a full refresh.
-                let visible = w.space() == active;
-                let focused = active_focused == Some(w.id());
-                let (win_snap, visual_changed) =
-                    w.snapshot(if visible { force_cells } else { false }, visible, focused);
-                if visual_changed {
-                    any_visual_changed = true;
-                }
-                win_snap
-            })
-            .collect();
+    fn assemble_session_snapshot(&self, mut windows: Vec<WindowSnapshot>) -> SessionSnapshot {
         windows.sort_by_key(|w| w.z_order);
-
         let spaces: Vec<SpaceSnapshot> = self
             .spaces
             .iter()
@@ -411,18 +435,49 @@ impl SessionState {
             })
             .collect();
 
-        (
-            SessionSnapshot {
-                session_name: self.session_name.clone(),
-                desktop_cols: self.desktop_cols,
-                desktop_rows: self.desktop_rows,
-                active_space: active,
-                spaces,
-                available_shells: self.available_shells.clone(),
-                windows,
-            },
-            any_visual_changed,
-        )
+        SessionSnapshot {
+            session_name: self.session_name.clone(),
+            desktop_cols: self.desktop_cols,
+            desktop_rows: self.desktop_rows,
+            active_space: self.active_space,
+            spaces,
+            available_shells: self.available_shells.clone(),
+            windows,
+        }
+    }
+
+    fn readonly_snapshot(&self) -> SessionSnapshot {
+        let active = self.active_space;
+        let windows = self
+            .windows
+            .iter()
+            .map(|w| w.readonly_snapshot(w.space() == active))
+            .collect();
+        self.assemble_session_snapshot(windows)
+    }
+
+    fn snapshot(&mut self, force_cells: bool) -> (SessionSnapshot, bool) {
+        let active = self.active_space;
+        let active_focused = self.active_focused_window_id();
+        let mut any_visual_changed = false;
+        let windows: Vec<WindowSnapshot> = self
+            .windows
+            .iter_mut()
+            .map(|w| {
+                // Cells are only shipped for the visible space; the client keeps its
+                // cached grid for everything else and a switch forces a full refresh.
+                let visible = w.space() == active;
+                let focused = active_focused == Some(w.id());
+                let (win_snap, visual_changed) =
+                    w.snapshot(if visible { force_cells } else { false }, visible, focused);
+                if visual_changed {
+                    any_visual_changed = true;
+                }
+                win_snap
+            })
+            .collect();
+
+        (self.assemble_session_snapshot(windows), any_visual_changed)
     }
 
     pub(crate) fn broadcast_snapshot(&mut self) {
@@ -467,8 +522,9 @@ impl SessionState {
     }
 
     fn send_snapshot_to_client(&mut self, client_id: u64) {
-        // Force cells so the requester always gets a complete grid.
-        let (snap, _) = self.snapshot(true);
+        // Build a read-only full snapshot so probes (`list`, `sessions`, `kill`) never mutate
+        // shared delta-elision hashes or clear alerts for attached clients.
+        let snap = self.readonly_snapshot();
         if let Some(conn) = self.clients.get(&client_id)
             && !conn.tx.send(ServerMessage::Snapshot(snap))
         {
@@ -534,19 +590,21 @@ impl SessionState {
         self.metadata_dirty = true;
     }
 
-    fn set_desktop_size(&mut self, desktop_cols: u16, desktop_rows: u16) {
-        self.desktop_cols = desktop_cols.max(MIN_DESKTOP_COLS);
-        self.desktop_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+    fn set_desktop_size(&mut self, desktop_cols: u16, desktop_rows: u16) -> bool {
+        let next_cols = desktop_cols.max(MIN_DESKTOP_COLS);
+        let next_rows = desktop_rows.max(MIN_DESKTOP_ROWS);
+        let changed = self.desktop_cols != next_cols || self.desktop_rows != next_rows;
+        self.desktop_cols = next_cols;
+        self.desktop_rows = next_rows;
+        changed
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn create_window(
         &mut self,
         requested_rect: Option<RectDto>,
         shell_path: Option<String>,
         space: Option<SpaceId>,
         cwd: Option<String>,
-        pty_tx: &SyncSender<PtyOutputEvent>,
         wake_tx: &Sender<()>,
     ) -> Result<()> {
         let id = self.next_window_id;
@@ -568,7 +626,6 @@ impl SessionState {
             shell_path.as_deref(),
             &self.available_shells,
             cwd.as_deref(),
-            pty_tx,
             wake_tx,
         )?;
         self.windows.push(window);
@@ -609,7 +666,7 @@ impl SessionState {
     }
 
     fn snap_window(&mut self, id: WindowId, slot: SnapSlot, desktop_cols: u16, desktop_rows: u16) {
-        self.set_desktop_size(desktop_cols, desktop_rows);
+        let size_changed = self.set_desktop_size(desktop_cols, desktop_rows);
         let dcols = self.desktop_cols;
         let drows = self.desktop_rows;
         let next_z = self.allocate_z_order();
@@ -619,6 +676,9 @@ impl SessionState {
         else {
             return;
         };
+        if size_changed {
+            self.fit_windows_to_desktop(Some(space));
+        }
         self.activate_window_space(space, id);
     }
 
@@ -654,7 +714,7 @@ impl SessionState {
     }
 
     fn toggle_maximize(&mut self, id: WindowId, desktop_cols: u16, desktop_rows: u16) {
-        self.set_desktop_size(desktop_cols, desktop_rows);
+        let size_changed = self.set_desktop_size(desktop_cols, desktop_rows);
         let max_rect = self.maximized_rect();
         let dcols = self.desktop_cols;
         let drows = self.desktop_rows;
@@ -665,6 +725,9 @@ impl SessionState {
         else {
             return;
         };
+        if size_changed {
+            self.fit_windows_to_desktop(Some(space));
+        }
         self.activate_window_space(space, id);
     }
 
@@ -708,7 +771,8 @@ impl SessionState {
         if let Some(pos) = self.windows.iter().position(|w| w.id() == id) {
             let win = self.windows.remove(pos);
             let space = win.space();
-            win.terminate_async();
+            let handle = win.terminate_async();
+            self.track_termination(handle);
             self.after_removal(space);
         }
     }
@@ -718,7 +782,12 @@ impl SessionState {
         if let Some(pos) = self.windows.iter().position(|w| w.id() == id) {
             let win = self.windows.remove(pos);
             let space = win.space();
-            win.reap_exited();
+            let handle = if win.is_exited() {
+                win.reap_exited()
+            } else {
+                win.terminate_async()
+            };
+            self.track_termination(handle);
             self.after_removal(space);
         }
     }
@@ -777,14 +846,19 @@ impl SessionState {
         };
         // Closing a space terminates everything it holds; the client confirms first.
         let mut remaining = Vec::with_capacity(self.windows.len());
+        let mut to_terminate = Vec::new();
         for win in self.windows.drain(..) {
             if win.space() == id {
-                win.terminate_async();
+                to_terminate.push(win);
             } else {
                 remaining.push(win);
             }
         }
         self.windows = remaining;
+        for win in to_terminate {
+            let handle = win.terminate_async();
+            self.track_termination(handle);
+        }
         self.spaces.remove(index);
         if self.active_space == id {
             let next = index.min(self.spaces.len() - 1);
@@ -798,7 +872,14 @@ impl SessionState {
         if self.space(space).is_none() {
             return;
         }
-        let Some(source) = self.window_mut(id).and_then(|win| win.move_to_space(space)) else {
+        let max_rect = self.maximized_rect();
+        let dcols = self.desktop_cols;
+        let drows = self.desktop_rows;
+        let Some(source) = self.window_mut(id).and_then(|win| {
+            let prev = win.move_to_space(space)?;
+            win.fit_to_desktop(max_rect, dcols, drows);
+            Some(prev)
+        }) else {
             return;
         };
         self.repair_focus(source);
@@ -834,22 +915,23 @@ impl SessionState {
 
     pub(crate) fn poll_children(&mut self) {
         const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(200);
+        #[cfg(windows)]
+        const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+        #[cfg(not(windows))]
+        const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
         let active_focused = self.active_focused_window_id();
+        let now = Instant::now();
+        let busy_due = self
+            .last_busy_poll
+            .is_none_or(|prev| now.duration_since(prev) >= BUSY_POLL_INTERVAL)
+            && self.windows.iter().any(|w| w.is_running());
+        if busy_due {
+            self.last_busy_poll = Some(now);
+        }
 
         #[cfg(windows)]
-        let windows_parents = {
-            const BUSY_POLL_INTERVAL: Duration = Duration::from_millis(200);
-            let now = Instant::now();
-            let due = self
-                .last_busy_poll
-                .is_none_or(|prev| now.duration_since(prev) >= BUSY_POLL_INTERVAL);
-            if due && self.windows.iter().any(|w| w.is_running()) {
-                self.last_busy_poll = Some(now);
-                Some(crate::platform::windows_parent_pids_with_children())
-            } else {
-                None
-            }
-        };
+        let windows_parents = busy_due.then(crate::platform::windows_parent_pids_with_children);
 
         let mut finished = Vec::new();
         for win in &mut self.windows {
@@ -857,7 +939,7 @@ impl SessionState {
             #[cfg(windows)]
             let changed = win.poll_status(is_active_focused, windows_parents.as_ref());
             #[cfg(not(windows))]
-            let changed = win.poll_status(is_active_focused);
+            let changed = win.poll_status(is_active_focused, busy_due);
             if changed {
                 self.dirty = true;
                 self.metadata_dirty = true;

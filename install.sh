@@ -114,18 +114,28 @@ parse_args() {
 }
 
 # Downloads a URL to stdout or a destination file (`fetch URL [DEST]`).
+# Only attaches GITHUB_TOKEN to GitHub API endpoints so release-asset redirects
+# to external storage hosts never leak credentials or fail with 400/401.
 fetch() {
     url="$1"
     dest="${2:-}"
+    use_token=0
+    case "$url" in
+        https://api.github.com/*)
+            if [ -n "${GITHUB_TOKEN:-}" ]; then
+                use_token=1
+            fi
+            ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
         if [ -n "$dest" ]; then
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if [ "$use_token" -eq 1 ]; then
                 curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -o "$dest" "$url"
             else
                 curl -fsSL -o "$dest" "$url"
             fi
         else
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if [ "$use_token" -eq 1 ]; then
                 curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$url"
             else
                 curl -fsSL "$url"
@@ -133,13 +143,13 @@ fetch() {
         fi
     elif command -v wget >/dev/null 2>&1; then
         if [ -n "$dest" ]; then
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if [ "$use_token" -eq 1 ]; then
                 wget -q --header="Authorization: Bearer $GITHUB_TOKEN" -O "$dest" "$url"
             else
                 wget -q -O "$dest" "$url"
             fi
         else
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if [ "$use_token" -eq 1 ]; then
                 wget -q --header="Authorization: Bearer $GITHUB_TOKEN" -O - "$url"
             else
                 wget -q -O - "$url"
@@ -197,6 +207,9 @@ detect_target() {
 resolve_tag() {
     if [ -n "$REQUESTED_VERSION" ]; then
         case "$REQUESTED_VERSION" in
+            *[!A-Za-z0-9._+-]*|*..*|/*)
+                err "invalid release version tag: '$REQUESTED_VERSION'"
+                ;;
             v*) printf '%s' "$REQUESTED_VERSION" ;;
             *)  printf 'v%s' "$REQUESTED_VERSION" ;;
         esac
@@ -215,8 +228,9 @@ resolve_tag() {
     fi
 
     # Fall back to the GitHub API (latest release, or most recent release including prereleases).
+    # Split on commas so greedy `.*` in POSIX sed matches the first `"tag_name"` even on minified JSON.
     api_json="$(fetch "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || fetch "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null || true)"
-    tag="$(printf '%s\n' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    tag="$(printf '%s\n' "$api_json" | tr ',' '\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [ -z "$tag" ]; then
         err "could not determine latest release tag from https://github.com/${REPO}/releases (pass a tag explicitly, e.g. 'sh -s -- v0.1.0')"
     fi
@@ -228,20 +242,20 @@ verify_checksum() {
     archive_name="$2"
     sums_file="$3"
 
-    expected="$(awk -v name="$archive_name" '$2 == name || $2 == "*" name { print $1; exit }' "$sums_file")"
-    if [ -z "$expected" ]; then
-        return 0
-    fi
+    expected="$(awk -v name="$archive_name" '$2 == name || $2 == "*" name { print tolower($1); exit }' "$sums_file")"
+    case "$expected" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) err "no valid SHA256 checksum entry found for $archive_name in SHA256SUMS.txt" ;;
+    esac
 
     if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$archive_file" | awk '{ print $1 }')"
+        actual="$(sha256sum "$archive_file" | awk '{ print tolower($1) }')"
     elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$archive_file" | awk '{ print $1 }')"
+        actual="$(shasum -a 256 "$archive_file" | awk '{ print tolower($1) }')"
     elif command -v openssl >/dev/null 2>&1; then
-        actual="$(openssl dgst -sha256 "$archive_file" | awk '{ print $NF }')"
+        actual="$(openssl dgst -sha256 "$archive_file" | awk '{ print tolower($NF) }')"
     else
-        say "warning: no SHA256 tool found; skipping checksum verification"
-        return 0
+        err "no SHA256 tool found (need sha256sum, shasum, or openssl) to verify $archive_name"
     fi
 
     if [ "$actual" != "$expected" ]; then
@@ -273,17 +287,19 @@ main() {
     archive_url="${base_url}/${archive}"
     sums_url="${base_url}/SHA256SUMS.txt"
 
-    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/${BIN_NAME}-install.XXXXXX")"
-    trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+    tmp_base="${TMPDIR:-/tmp}"
+    tmp_dir="$(mktemp -d "${tmp_base%/}/${BIN_NAME}-install.XXXXXX")"
+    trap 'rm -rf "$tmp_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     say "Installing ${BIN_NAME} ${tag} (${target})..."
     archive_path="${tmp_dir}/${archive}"
     fetch "$archive_url" "$archive_path" || err "failed to download ${archive_url}"
 
     sums_path="${tmp_dir}/SHA256SUMS.txt"
-    if fetch "$sums_url" "$sums_path" 2>/dev/null; then
-        verify_checksum "$archive_path" "$archive" "$sums_path"
-    fi
+    fetch "$sums_url" "$sums_path" || err "failed to download ${sums_url} for checksum verification"
+    verify_checksum "$archive_path" "$archive" "$sums_path"
 
     if [ "$ext" = "zip" ]; then
         unzip -q "$archive_path" -d "$tmp_dir"
@@ -298,12 +314,15 @@ main() {
 
     mkdir -p "$INSTALL_DIR"
     dest_path="${INSTALL_DIR}/${exe}"
+    staged_path="${INSTALL_DIR}/.${exe}.tmp.$$"
     if command -v install >/dev/null 2>&1; then
-        install -m 755 "$extracted_bin" "$dest_path"
+        install -m 755 "$extracted_bin" "$staged_path"
     else
-        cp "$extracted_bin" "$dest_path"
-        chmod 755 "$dest_path"
+        cp "$extracted_bin" "$staged_path"
+        chmod 755 "$staged_path"
     fi
+    # Atomic rename avoids ETXTBSY when upgrading while a tuidesk daemon is running.
+    mv -f "$staged_path" "$dest_path"
 
     say "Installed ${BIN_NAME} to ${dest_path}"
 

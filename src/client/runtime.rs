@@ -44,6 +44,12 @@ impl FrameStdout {
         }
     }
 
+    fn clear(&self) {
+        if let Ok(mut buf) = self.buf.lock() {
+            buf.clear();
+        }
+    }
+
     fn flush_frame(&self) -> io::Result<()> {
         let mut buf = self
             .buf
@@ -53,10 +59,9 @@ impl FrameStdout {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        stdout.write_all(&buf)?;
-        stdout.flush()?;
+        let res = stdout.write_all(&buf).and_then(|()| stdout.flush());
         buf.clear();
-        Ok(())
+        res
     }
 }
 
@@ -104,6 +109,9 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
+        // Construct the guard right after entering raw mode so a failure in `execute!`
+        // still runs `Drop` and restores the terminal cleanly.
+        let guard = Self;
         let mut stdout = io::stdout();
         execute!(
             stdout,
@@ -112,7 +120,7 @@ impl TerminalGuard {
             EnableBracketedPaste,
             cursor::Hide
         )?;
-        Ok(Self)
+        Ok(guard)
     }
 }
 
@@ -121,6 +129,7 @@ impl Drop for TerminalGuard {
         let mut stdout: Stdout = io::stdout();
         let _ = execute!(
             stdout,
+            EndSynchronizedUpdate,
             SetCursorStyle::DefaultUserShape,
             cursor::Show,
             DisableBracketedPaste,
@@ -196,25 +205,34 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
         windows: Vec::new(),
     };
 
-    let initial_snapshot = match loop_rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(LoopEvent::DaemonMessage(ServerMessage::Snapshot(snap))) => snap,
-        Ok(LoopEvent::DaemonMessage(ServerMessage::CopyToClipboard { .. })) => empty_fallback(),
-        Ok(LoopEvent::DaemonMessage(ServerMessage::Error(e))) => anyhow::bail!(e),
-        Ok(LoopEvent::DaemonMessage(ServerMessage::ShuttingDown)) => return Ok(()),
-        Ok(LoopEvent::DaemonError(e)) => anyhow::bail!(
-            "{e} (restart session '{}' with `tuidesk kill {}` if a daemon from an older build is running)",
-            endpoint.session_name,
-            endpoint.session_name
-        ),
-        Ok(LoopEvent::DaemonClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!(
-                "daemon for session '{}' disconnected before sending an initial snapshot",
+    let mut early_clipboard = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let initial_snapshot = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break empty_fallback();
+        };
+        match loop_rx.recv_timeout(remaining) {
+            Ok(LoopEvent::DaemonMessage(ServerMessage::Snapshot(snap))) => break snap,
+            Ok(LoopEvent::DaemonMessage(ServerMessage::CopyToClipboard { target, data })) => {
+                early_clipboard.push((target, data));
+            }
+            Ok(LoopEvent::DaemonMessage(ServerMessage::Error(e))) => anyhow::bail!(e),
+            Ok(LoopEvent::DaemonMessage(ServerMessage::ShuttingDown)) => return Ok(()),
+            Ok(LoopEvent::DaemonError(e)) => anyhow::bail!(
+                "{e} (restart session '{}' with `tuidesk kill {}` if a daemon from an older build is running)",
+                endpoint.session_name,
                 endpoint.session_name
-            );
+            ),
+            Ok(LoopEvent::DaemonClosed) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!(
+                    "daemon for session '{}' disconnected before sending an initial snapshot",
+                    endpoint.session_name
+                );
+            }
+            Ok(LoopEvent::Terminal(_))
+            | Ok(LoopEvent::TerminalError(_))
+            | Err(mpsc::RecvTimeoutError::Timeout) => break empty_fallback(),
         }
-        Ok(LoopEvent::Terminal(_))
-        | Ok(LoopEvent::TerminalError(_))
-        | Err(mpsc::RecvTimeoutError::Timeout) => empty_fallback(),
     };
 
     let _guard = TerminalGuard::enter()?;
@@ -242,6 +260,9 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
     let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
 
     let mut app = ClientApp::with_options(initial_snapshot, client_cwd, prefix);
+    for (target, data) in early_clipboard {
+        app.queue_clipboard(target, data);
+    }
     let mut needs_redraw = true;
     let mut active_cursor_style = CursorStyle::Default;
     let mut last_reported_size = (cols, rows);
@@ -278,6 +299,11 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
             needs_redraw = true;
         }
 
+        let area = Rect::new(0, 0, last_reported_size.0, last_reported_size.1);
+        if app.refresh_hover_tooltip(area, Instant::now()) {
+            needs_redraw = true;
+        }
+
         if needs_redraw {
             draw_frame(
                 &mut terminal,
@@ -291,7 +317,7 @@ pub fn run_client(endpoint: &SessionEndpoint, prefix: Option<PrefixKey>) -> Resu
         // Block until either a daemon snapshot or terminal input arrives (or the next housekeeping
         // timer fires), then drain every immediately queued event before painting one clean frame.
         let wait_timeout = app
-            .next_notice_timeout()
+            .next_wakeup_timeout()
             .map_or(SIZE_RECONCILE_INTERVAL, |t| t.min(SIZE_RECONCILE_INTERVAL));
         let first_event = match loop_rx.recv_timeout(wait_timeout) {
             Ok(ev) => Some(ev),
@@ -402,12 +428,15 @@ fn draw_frame(
     // the entire frame inside `FrameStdout` ensures `[BSU ... diff ... cursor ... ESU]` flushes
     // to stdout in a single atomic write regardless of frame size.
     let _ = crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
-    terminal.draw(|frame| {
+    if let Err(err) = terminal.draw(|frame| {
         let area = frame.area();
         let view = app.prepare_render(area);
         render_desktop(frame.buffer_mut(), area, &view);
         place_cursor(frame, &view);
-    })?;
+    }) {
+        frame_out.clear();
+        return Err(err.into());
+    }
     let next_style = app.desired_cursor_style();
     if next_style != *active_cursor_style {
         let _ = crossterm::queue!(terminal.backend_mut(), map_cursor_style(next_style));

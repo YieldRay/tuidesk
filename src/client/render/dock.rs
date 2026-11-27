@@ -1,6 +1,5 @@
 //! Bottom dock rendering: menu trigger, spaces, window pills, dividers, and right-aligned badges.
 
-use super::overlays::render_menu;
 use crate::client::dock::{
     dock_divider_columns, dock_label, dock_session_badge, has_duplicate_titles,
     overflow_pill_label, space_chip_label,
@@ -172,11 +171,5 @@ pub(crate) fn render_dock(buf: &mut Buffer, area: Rect, view: &RenderView<'_>) {
                 buf.set_string(right_x, bar_y, badge, style);
             }
         }
-    }
-
-    if let Some(menu) = view.menu {
-        let mut fitted = menu.clone();
-        fitted.relayout(area);
-        render_menu(buf, area, &fitted, view.hover_point);
     }
 }

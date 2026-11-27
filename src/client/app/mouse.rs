@@ -1,15 +1,15 @@
 //! Mouse hit-testing, drag/resize gestures, context menus, and pane mouse forwarding.
 
 use super::{ClickTarget, ClientApp, DragState};
-use crate::client::DOUBLE_CLICK_MS;
 use crate::client::clipboard::{
     PaneSelection, base64_encode, extract_selected_text, word_bounds_at,
 };
 use crate::client::geometry::{detect_snap_slot, find_linked_neighbors};
 use crate::client::model::{
     ChromeHoverTarget, ConfirmDialog, DockItemAction, HintAction, HitRegion, MenuKind, MessageSink,
-    NATIVE_BUTTON_STYLE, RenamePrompt, button_cluster_span,
+    Modal, NATIVE_BUTTON_STYLE, RenamePrompt, button_cluster_span, window_title_pill_layout,
 };
+use crate::client::{CHROME_TOP, DOUBLE_CLICK_MS};
 use crate::protocol::{ClientMessage, DOCK_HEIGHT, MouseMode, RectDto};
 use crate::terminal_encoding::encode_mouse_for_pane;
 use anyhow::Result;
@@ -28,24 +28,43 @@ impl ClientApp {
     ) -> Result<bool> {
         let previous_hover = self.hover_point;
         self.hover_point = Some((mouse.column, mouse.row));
+        let dismissed_tooltip = if matches!(mouse.kind, MouseEventKind::Moved) {
+            self.track_hover_reveal(area);
+            false
+        } else if matches!(
+            mouse.kind,
+            MouseEventKind::Down(_)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::Drag(_)
+        ) {
+            self.dismiss_hover_tooltip()
+        } else {
+            false
+        };
         let disarmed = matches!(mouse.kind, MouseEventKind::Down(_)) && self.disarm_prefix();
 
-        if self.rename.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(_))
-                && !RenamePrompt::contains(area, mouse.column, mouse.row)
-            {
-                self.rename = None;
-                return Ok(true);
+        match &self.modal {
+            Some(Modal::Rename(_)) => {
+                if matches!(mouse.kind, MouseEventKind::Down(_))
+                    && !RenamePrompt::contains(area, mouse.column, mouse.row)
+                {
+                    self.modal = None;
+                    return Ok(true);
+                }
+                return Ok(disarmed || dismissed_tooltip);
             }
-            return Ok(disarmed);
-        }
-
-        if self.dialog.is_some() {
-            return Ok(self.handle_dialog_mouse(mouse, area, sink)? || disarmed);
-        }
-
-        if self.menu.is_some() {
-            return Ok(self.handle_menu_mouse(mouse, area, sink)? || disarmed);
+            Some(Modal::Dialog(_)) => {
+                return Ok(self.handle_dialog_mouse(mouse, area, sink)?
+                    || disarmed
+                    || dismissed_tooltip);
+            }
+            Some(Modal::Menu(_)) => {
+                return Ok(self.handle_menu_mouse(mouse, area, sink)?
+                    || disarmed
+                    || dismissed_tooltip);
+            }
+            None => {}
         }
 
         let changed = match mouse.kind {
@@ -77,7 +96,7 @@ impl ClientApp {
                 false
             }
         };
-        Ok(changed || disarmed)
+        Ok(changed || disarmed || dismissed_tooltip)
     }
 
     fn handle_dialog_mouse(
@@ -86,29 +105,29 @@ impl ClientApp {
         area: Rect,
         sink: &impl MessageSink,
     ) -> Result<bool> {
-        if let Some(dialog) = &mut self.dialog {
+        if let Some(Modal::Dialog(dialog)) = &mut self.modal {
             dialog.relayout(area);
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let action = self
-                    .dialog
-                    .as_ref()
-                    .and_then(|d| d.action_at(mouse.column, mouse.row));
+                let action = match &self.modal {
+                    Some(Modal::Dialog(d)) => d.action_at(mouse.column, mouse.row),
+                    _ => None,
+                };
                 match action {
                     Some(ConfirmDialog::CONFIRM) => {
-                        if let Some(dialog) = self.dialog.take()
+                        if let Some(Modal::Dialog(dialog)) = self.modal.take()
                             && let Some(msg) = self.apply_confirm_target(dialog.target)
                         {
                             sink.send(&msg)?;
                         }
                     }
-                    Some(_) | None => self.dialog = None,
+                    Some(_) | None => self.modal = None,
                 }
                 Ok(true)
             }
             MouseEventKind::Moved | MouseEventKind::Drag(_) => {
-                if let Some(dialog) = &mut self.dialog
+                if let Some(Modal::Dialog(dialog)) = &mut self.modal
                     && let Some(index) = dialog.action_at(mouse.column, mouse.row)
                     && dialog.selected != index
                 {
@@ -118,7 +137,7 @@ impl ClientApp {
                 Ok(false)
             }
             MouseEventKind::Down(_) => {
-                self.dialog = None;
+                self.modal = None;
                 Ok(true)
             }
             _ => Ok(false),
@@ -131,46 +150,46 @@ impl ClientApp {
         area: Rect,
         sink: &impl MessageSink,
     ) -> Result<bool> {
-        if let Some(menu) = &mut self.menu {
+        if let Some(menu) = self.modal_menu_mut() {
             menu.relayout(area);
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let inside = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .is_some_and(|m| m.contains(mouse.column, mouse.row));
                 if let Some(action) = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .and_then(|m| m.action_at(mouse.column, mouse.row))
                 {
                     self.dispatch_menu_action(action, area, sink)?;
                 } else if !inside {
-                    let prev_kind = self.menu.as_ref().map(|m| m.kind);
+                    let prev_kind = self.modal_menu().map(|m| m.kind);
                     self.close_menu();
                     // Clicking a different dock trigger switches directly instead of requiring two clicks.
                     match self.hit_test(mouse.column, mouse.row, area) {
-                        HitRegion::DockMenuButton if prev_kind != Some(MenuKind::Main) => {
+                        HitRegion::Dock(DockItemAction::Menu)
+                            if prev_kind != Some(MenuKind::Main) =>
+                        {
                             self.open_main_menu(area);
                         }
-                        HitRegion::DockSpaceOverflow
+                        HitRegion::Dock(action @ DockItemAction::SpaceOverflow(_))
                             if prev_kind != Some(MenuKind::SpaceOverflow) =>
                         {
-                            let anchor = self
-                                .dock_anchor_x(|a| matches!(a, DockItemAction::SpaceOverflow(_)));
+                            let anchor = self.dock_anchor_x(action);
                             self.open_space_overflow_menu(area, anchor);
                         }
-                        HitRegion::DockWindowOverflow
+                        HitRegion::Dock(action @ DockItemAction::WindowOverflow(_))
                             if prev_kind != Some(MenuKind::WindowOverflow) =>
                         {
-                            let anchor = self
-                                .dock_anchor_x(|a| matches!(a, DockItemAction::WindowOverflow(_)));
+                            let anchor = self.dock_anchor_x(action);
                             self.open_window_overflow_menu(area, anchor);
                         }
-                        HitRegion::DockSpaceChip(_)
-                        | HitRegion::DockNewSpace
-                        | HitRegion::DockWindowItem(_) => {
+                        HitRegion::Dock(
+                            DockItemAction::Space(_)
+                            | DockItemAction::NewSpace
+                            | DockItemAction::Window(_),
+                        ) => {
                             return self.handle_left_down(mouse, area, sink);
                         }
                         _ => {}
@@ -180,8 +199,7 @@ impl ClientApp {
             }
             MouseEventKind::Down(MouseButton::Right) => {
                 let inside = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .is_some_and(|m| m.contains(mouse.column, mouse.row));
                 if !inside {
                     self.close_menu();
@@ -190,10 +208,10 @@ impl ClientApp {
                 Ok(false)
             }
             MouseEventKind::Moved | MouseEventKind::Drag(_) => {
-                if let Some(menu) = &mut self.menu {
+                if let Some(menu) = self.modal_menu_mut() {
                     let next = menu
                         .item_at(mouse.column, mouse.row)
-                        .filter(|&idx| menu.items[idx].enabled && menu.items[idx].action.is_some());
+                        .filter(|&idx| menu.items[idx].is_action());
                     if menu.selected != next {
                         menu.selected = next;
                         return Ok(true);
@@ -202,7 +220,7 @@ impl ClientApp {
                 Ok(false)
             }
             MouseEventKind::ScrollUp => {
-                if let Some(menu) = &mut self.menu
+                if let Some(menu) = self.modal_menu_mut()
                     && menu.contains(mouse.column, mouse.row)
                 {
                     menu.scroll_by(-1);
@@ -211,7 +229,7 @@ impl ClientApp {
                 Ok(false)
             }
             MouseEventKind::ScrollDown => {
-                if let Some(menu) = &mut self.menu
+                if let Some(menu) = self.modal_menu_mut()
                     && menu.contains(mouse.column, mouse.row)
                 {
                     menu.scroll_by(1);
@@ -221,8 +239,7 @@ impl ClientApp {
             }
             MouseEventKind::Down(_) => {
                 let inside = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .is_some_and(|m| m.contains(mouse.column, mouse.row));
                 if !inside {
                     self.close_menu();
@@ -241,20 +258,20 @@ impl ClientApp {
     ) -> Result<bool> {
         let had_selection = self.selection.take().is_some();
         match self.hit_test(mouse.column, mouse.row, area) {
-            HitRegion::DockMenuButton => self.open_main_menu(area),
-            HitRegion::DockSpaceChip(id) => {
+            HitRegion::Dock(DockItemAction::Menu) => self.open_main_menu(area),
+            HitRegion::Dock(DockItemAction::Space(id)) => {
                 self.desktop_selected = None;
                 sink.send(&ClientMessage::SwitchSpace { id })?;
             }
-            HitRegion::DockSpaceOverflow => {
-                let anchor = self.dock_anchor_x(|a| matches!(a, DockItemAction::SpaceOverflow(_)));
+            HitRegion::Dock(action @ DockItemAction::SpaceOverflow(_)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_space_overflow_menu(area, anchor);
             }
-            HitRegion::DockNewSpace => {
+            HitRegion::Dock(DockItemAction::NewSpace) => {
                 self.desktop_selected = None;
                 sink.send(&ClientMessage::CreateSpace { name: None })?;
             }
-            HitRegion::DockWindowItem(id) => {
+            HitRegion::Dock(DockItemAction::Window(id)) => {
                 if let Some(win) = self.window(id) {
                     if win.minimized {
                         sink.send(&ClientMessage::SetMinimized {
@@ -271,8 +288,8 @@ impl ClientApp {
                     }
                 }
             }
-            HitRegion::DockWindowOverflow => {
-                let anchor = self.dock_anchor_x(|a| matches!(a, DockItemAction::WindowOverflow(_)));
+            HitRegion::Dock(action @ DockItemAction::WindowOverflow(_)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_window_overflow_menu(area, anchor);
             }
             HitRegion::WindowClose(id) => {
@@ -460,11 +477,11 @@ impl ClientApp {
         sink: &impl MessageSink,
     ) -> Result<bool> {
         match self.hit_test(mouse.column, mouse.row, area) {
-            HitRegion::DockWindowItem(id) => {
+            HitRegion::Dock(DockItemAction::Window(id)) => {
                 self.request_close_window(id, area, sink)?;
                 Ok(true)
             }
-            HitRegion::DockSpaceChip(id) => {
+            HitRegion::Dock(DockItemAction::Space(id)) => {
                 if self.snapshot.spaces.len() > 1 {
                     self.request_close_space(id, area, sink)?;
                     return Ok(true);
@@ -486,20 +503,20 @@ impl ClientApp {
         sink: &impl MessageSink,
     ) -> Result<bool> {
         match self.hit_test(mouse.column, mouse.row, area) {
-            HitRegion::DockSpaceChip(id) => {
-                let anchor = self.dock_anchor_x(|a| a == DockItemAction::Space(id));
+            HitRegion::Dock(action @ DockItemAction::Space(id)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_space_menu(id, area, anchor);
             }
-            HitRegion::DockSpaceOverflow => {
-                let anchor = self.dock_anchor_x(|a| matches!(a, DockItemAction::SpaceOverflow(_)));
+            HitRegion::Dock(action @ DockItemAction::SpaceOverflow(_)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_space_overflow_menu(area, anchor);
             }
-            HitRegion::DockWindowItem(id) => {
-                let anchor = self.dock_anchor_x(|a| a == DockItemAction::Window(id));
+            HitRegion::Dock(action @ DockItemAction::Window(id)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_pill_menu(id, area, anchor);
             }
-            HitRegion::DockWindowOverflow => {
-                let anchor = self.dock_anchor_x(|a| matches!(a, DockItemAction::WindowOverflow(_)));
+            HitRegion::Dock(action @ DockItemAction::WindowOverflow(_)) => {
+                let anchor = self.dock_anchor_x(action);
                 self.open_window_overflow_menu(area, anchor);
             }
             HitRegion::WindowTitleBar(id) => {
@@ -573,7 +590,7 @@ impl ClientApp {
                 .min(cols.saturating_sub(1));
             let local_row = mouse
                 .row
-                .saturating_sub(rect.y.saturating_add(1))
+                .saturating_sub(rect.y.saturating_add(CHROME_TOP))
                 .min(rows.saturating_sub(1));
             if sel.head != (local_col, local_row) {
                 sel.head = (local_col, local_row);
@@ -674,13 +691,14 @@ impl ClientApp {
                     sink.send(&ClientMessage::PtyInput { id, data: bytes })?;
                 }
             } else {
-                self.selection = None;
+                let had_selection = self.selection.take().is_some();
                 let delta = if matches!(mouse.kind, MouseEventKind::ScrollUp) {
                     3
                 } else {
                     -3
                 };
                 sink.send(&ClientMessage::ScrollWindow { id, delta })?;
+                return Ok(had_selection);
             }
         }
         Ok(false)
@@ -752,10 +770,10 @@ impl ClientApp {
         updates
     }
 
-    fn dock_anchor_x(&self, predicate: impl Fn(DockItemAction) -> bool) -> u16 {
+    fn dock_anchor_x(&self, action: DockItemAction) -> u16 {
         self.dock_items
             .iter()
-            .find(|i| predicate(i.action))
+            .find(|i| i.action == action)
             .map(|i| i.x)
             .unwrap_or(1)
     }
@@ -771,27 +789,33 @@ impl ClientApp {
             return None;
         }
         match self.hit_test(x, y, area) {
+            HitRegion::Dock(action) => Some(ChromeHoverTarget::Dock(action)),
             HitRegion::WindowClose(id) => Some(ChromeHoverTarget::WindowClose(id)),
             HitRegion::WindowMinimize(id) => Some(ChromeHoverTarget::WindowMinimize(id)),
             HitRegion::WindowMaximize(id) => Some(ChromeHoverTarget::WindowMaximize(id)),
             HitRegion::WindowTitleBar(id) => self.window(id).and_then(|win| {
                 let rect = self.effective_rect(win, area);
-                let (start, end) = button_cluster_span(rect, NATIVE_BUTTON_STYLE)?;
-                (y == rect.y && x >= start && x <= end)
-                    .then_some(ChromeHoverTarget::WindowControlCluster(id))
+                let right = rect.x.saturating_add(rect.width).min(area.width);
+                let width = right.saturating_sub(rect.x);
+                let clipped = RectDto { width, ..rect };
+                if let Some((start, end)) = button_cluster_span(clipped, NATIVE_BUTTON_STYLE)
+                    && y == rect.y
+                    && x >= start
+                    && x <= end
+                {
+                    return Some(ChromeHoverTarget::WindowControlCluster(id));
+                }
+                let pill =
+                    window_title_pill_layout(win, rect.x, right, width, NATIVE_BUTTON_STYLE)?;
+                (y == rect.y && x >= pill.pill_x && x < pill.pill_end)
+                    .then_some(ChromeHoverTarget::WindowTitleText(id))
             }),
             HitRegion::WindowScrollReset(id) => Some(ChromeHoverTarget::WindowScrollReset(id)),
             HitRegion::WindowResizeEdge { id, edges } => {
                 Some(ChromeHoverTarget::WindowResizeEdge(id, edges))
             }
-            HitRegion::DockMenuButton => Some(ChromeHoverTarget::DockMenu),
-            HitRegion::DockSpaceChip(id) => Some(ChromeHoverTarget::DockSpace(id)),
-            HitRegion::DockSpaceOverflow => Some(ChromeHoverTarget::DockSpaceOverflow),
-            HitRegion::DockNewSpace => Some(ChromeHoverTarget::DockNewSpace),
-            HitRegion::DockWindowItem(id) => Some(ChromeHoverTarget::DockWindow(id)),
-            HitRegion::DockWindowOverflow => Some(ChromeHoverTarget::DockWindowOverflow),
             HitRegion::DesktopHint(action) => Some(ChromeHoverTarget::DesktopHint(action)),
-            _ => None,
+            HitRegion::WindowClient { .. } | HitRegion::DesktopBackground => None,
         }
     }
 }

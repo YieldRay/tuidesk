@@ -1,7 +1,7 @@
 //! UI model types: hit regions, menus, dialogs, resize edges, and keyboard-routing states.
 
-use crate::client::text::display_width;
-use crate::protocol::{DOCK_HEIGHT, RectDto, SnapSlot, SpaceId, WindowId};
+use crate::client::text::{display_width, single_line, truncate_display_width, wrapped_line_count};
+use crate::protocol::{DOCK_HEIGHT, RectDto, SnapSlot, SpaceId, WindowId, WindowSnapshot};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use std::str::FromStr;
@@ -122,6 +122,73 @@ pub fn button_columns(rect: RectDto, style: ButtonStyle) -> Option<(u16, u16, u1
     })
 }
 
+/// Title text a window displays, sanitized to a single line with any exit annotation.
+pub(crate) fn window_display_title(win: &WindowSnapshot) -> String {
+    let clean = single_line(&win.title);
+    if win.exited {
+        match win.exit_code {
+            Some(code) if code != 0 => format!("{clean} [exit {code}]"),
+            _ => format!("{clean} [exited]"),
+        }
+    } else {
+        clean
+    }
+}
+
+/// Resolved layout of a window's top-border title pill, shared by rendering, hover detection,
+/// and hover-reveal tooltips so their hit-boxes and truncation thresholds never drift.
+pub(crate) struct WindowTitlePill {
+    pub(crate) pill_x: u16,
+    pub(crate) pill_end: u16,
+    pub(crate) body: String,
+    pub(crate) body_len: u16,
+    pub(crate) full_title: String,
+    pub(crate) clipped: bool,
+}
+
+/// Computes the exact rendered bounds and clipped state of `win`'s title pill within `[rect_x, right)`.
+pub(crate) fn window_title_pill_layout(
+    win: &WindowSnapshot,
+    rect_x: u16,
+    right: u16,
+    width: u16,
+    style: ButtonStyle,
+) -> Option<WindowTitlePill> {
+    let pill_left = rect_x
+        + match style {
+            ButtonStyle::Mac if width >= 12 => 8,
+            _ => 2,
+        };
+    let pill_right = match style {
+        ButtonStyle::Windows if width >= 12 => right.saturating_sub(8),
+        _ => right.saturating_sub(2),
+    };
+    if pill_right <= pill_left + 7 {
+        return None;
+    }
+    let available = pill_right - pill_left;
+    let budget = available.saturating_sub(4) as usize;
+    let full_title = window_display_title(win);
+    let clipped = usize::from(display_width(&full_title)) > budget;
+    let title = truncate_display_width(&full_title, budget);
+    let body = format!(" {title} ");
+    let body_len = display_width(&body);
+    let total = body_len.saturating_add(2);
+    let pill_x = match style {
+        ButtonStyle::Mac => pill_right.saturating_sub(total).max(pill_left),
+        ButtonStyle::Windows => pill_left,
+    };
+    let pill_end = pill_x.saturating_add(total).min(pill_right);
+    Some(WindowTitlePill {
+        pill_x,
+        pill_end,
+        body,
+        body_len,
+        full_title,
+        clipped,
+    })
+}
+
 /// Inclusive horizontal span `(start_col, end_col)` of the 3-button cluster on the top border
 /// (buttons plus the 1-cell spaces between and around them).
 pub(crate) fn button_cluster_span(rect: RectDto, style: ButtonStyle) -> Option<(u16, u16)> {
@@ -187,12 +254,7 @@ pub(crate) struct ResizeEdges {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HitRegion {
-    DockMenuButton,
-    DockSpaceChip(SpaceId),
-    DockSpaceOverflow,
-    DockNewSpace,
-    DockWindowItem(WindowId),
-    DockWindowOverflow,
+    Dock(DockItemAction),
     WindowClose(WindowId),
     WindowMinimize(WindowId),
     WindowMaximize(WindowId),
@@ -214,19 +276,22 @@ pub(crate) enum HitRegion {
 /// Identifies a hoverable UI chrome element so mouse motion only triggers a redraw on transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChromeHoverTarget {
+    Dock(DockItemAction),
     WindowClose(WindowId),
     WindowMinimize(WindowId),
     WindowMaximize(WindowId),
     WindowControlCluster(WindowId),
     WindowScrollReset(WindowId),
     WindowResizeEdge(WindowId, ResizeEdges),
-    DockMenu,
-    DockSpace(SpaceId),
-    DockSpaceOverflow,
-    DockNewSpace,
-    DockWindow(WindowId),
-    DockWindowOverflow,
+    WindowTitleText(WindowId),
     DesktopHint(HintAction),
+}
+
+/// Full text for a clipped chrome label, anchored to the element that clipped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tooltip {
+    pub(crate) text: String,
+    pub(crate) anchor: Rect,
 }
 
 /// Clickable actions offered by the empty-desktop keyboard card.
@@ -300,6 +365,15 @@ pub(crate) fn desktop_hint_entries(
     }
 }
 
+/// Centered top-left `(x, y)` for a popup box of `(width, height)` above the dock.
+fn centered_origin(area: Rect, width: u16, height: u16) -> (u16, u16) {
+    let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+    (
+        area.width.saturating_sub(width) / 2,
+        desktop_h.saturating_sub(height) / 2,
+    )
+}
+
 pub(crate) fn layout_hint_card(
     no_windows: bool,
     has_selection: bool,
@@ -326,8 +400,7 @@ pub(crate) fn layout_hint_card(
         return None;
     }
 
-    let x = area.width.saturating_sub(width) / 2;
-    let y = desktop_h.saturating_sub(height) / 2;
+    let (x, y) = centered_origin(area, width, height);
     Some(HintCard {
         x,
         y,
@@ -359,6 +432,14 @@ pub(crate) enum PrefixBadge {
     Raw,
 }
 
+/// Single active modal overlay owned by `ClientApp`, making overlapping modals impossible.
+#[derive(Debug, Clone)]
+pub(crate) enum Modal {
+    Menu(MenuState),
+    Dialog(ConfirmDialog),
+    Rename(RenamePrompt),
+}
+
 /// Read-only view of `ClientApp` consumed by the renderer so drawing never reaches into
 /// controller/input internals.
 pub(crate) struct RenderView<'a> {
@@ -368,9 +449,8 @@ pub(crate) struct RenderView<'a> {
     pub(crate) desktop_selected: Option<WindowId>,
     pub(crate) status_notice: Option<&'a str>,
     pub(crate) prefix_badge: Option<PrefixBadge>,
-    pub(crate) menu: Option<&'a MenuState>,
-    pub(crate) dialog: Option<&'a ConfirmDialog>,
-    pub(crate) rename: Option<&'a RenamePrompt>,
+    pub(crate) modal: Option<&'a Modal>,
+    pub(crate) tooltip: Option<Tooltip>,
     pub(crate) hint_card: Option<HintCard>,
     pub(crate) snap_preview: Option<RectDto>,
     pub(crate) hovered_resize: Option<(WindowId, ResizeEdges)>,
@@ -424,6 +504,18 @@ pub(crate) enum MenuKind {
     Help,
 }
 
+impl MenuKind {
+    pub(crate) fn min_width(self) -> u16 {
+        match self {
+            Self::Help => 46,
+            Self::Main | Self::Desktop | Self::SpaceChip(_) => 26,
+            Self::WindowPill(_) | Self::WindowOverflow => 24,
+            Self::SpaceOverflow => 22,
+            Self::WindowTitle(_) => 20,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MenuAction {
     NewWindowWithShell(String),
@@ -455,12 +547,21 @@ pub(crate) enum MenuAction {
     QuitAll,
 }
 
+/// Discriminated role of a row inside a popup menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MenuItemKind {
+    /// Accent section heading (non-interactive).
+    Header,
+    /// Plain informational row such as a shortcut reference entry (non-interactive).
+    Info,
+    /// Interactive command row.
+    Action { action: MenuAction, danger: bool },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MenuItem {
     pub(crate) label: String,
-    pub(crate) action: Option<MenuAction>,
-    pub(crate) enabled: bool,
-    pub(crate) danger: bool,
+    pub(crate) kind: MenuItemKind,
     pub(crate) separator_before: bool,
 }
 
@@ -468,15 +569,18 @@ impl MenuItem {
     pub(crate) fn action(label: impl Into<String>, action: MenuAction) -> Self {
         Self {
             label: label.into(),
-            action: Some(action),
-            enabled: true,
-            danger: false,
+            kind: MenuItemKind::Action {
+                action,
+                danger: false,
+            },
             separator_before: false,
         }
     }
 
     pub(crate) fn danger(mut self) -> Self {
-        self.danger = true;
+        if let MenuItemKind::Action { danger, .. } = &mut self.kind {
+            *danger = true;
+        }
         self
     }
 
@@ -489,9 +593,7 @@ impl MenuItem {
     pub(crate) fn header(label: impl Into<String>) -> Self {
         Self {
             label: label.into(),
-            action: None,
-            enabled: false,
-            danger: false,
+            kind: MenuItemKind::Header,
             separator_before: false,
         }
     }
@@ -500,11 +602,24 @@ impl MenuItem {
     pub(crate) fn info(label: impl Into<String>) -> Self {
         Self {
             label: label.into(),
-            action: None,
-            enabled: true,
-            danger: false,
+            kind: MenuItemKind::Info,
             separator_before: false,
         }
+    }
+
+    pub(crate) fn action_ref(&self) -> Option<&MenuAction> {
+        match &self.kind {
+            MenuItemKind::Action { action, .. } => Some(action),
+            MenuItemKind::Header | MenuItemKind::Info => None,
+        }
+    }
+
+    pub(crate) fn is_action(&self) -> bool {
+        matches!(self.kind, MenuItemKind::Action { .. })
+    }
+
+    pub(crate) fn is_header(&self) -> bool {
+        matches!(self.kind, MenuItemKind::Header)
     }
 }
 
@@ -543,8 +658,7 @@ impl RenamePrompt {
         if height >= desktop_h || width < 12 {
             return None;
         }
-        let x = area.width.saturating_sub(width) / 2;
-        let y = desktop_h.saturating_sub(height) / 2;
+        let (x, y) = centered_origin(area, width, height);
         Some((x, y, width, height))
     }
 
@@ -615,6 +729,15 @@ pub(crate) enum ConfirmTarget {
     QuitAll,
 }
 
+impl ConfirmTarget {
+    fn preferred_width(self) -> u16 {
+        match self {
+            Self::QuitAll => 52,
+            Self::Window(_) | Self::Space(_) => 46,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ConfirmDialog {
     pub(crate) target: ConfirmTarget,
@@ -631,22 +754,26 @@ pub(crate) struct ConfirmDialog {
 impl ConfirmDialog {
     pub(crate) const CANCEL: usize = 0;
     pub(crate) const CONFIRM: usize = 1;
-    pub(crate) const HEIGHT: u16 = 8;
+    /// Fixed rows around the heading and message: borders, spacers, and two buttons.
+    const CHROME_ROWS: u16 = 6;
 
     pub(crate) fn centered(
         target: ConfirmTarget,
         heading: String,
         message: String,
         confirm_label: &'static str,
-        preferred_width: u16,
         area: Rect,
     ) -> Self {
-        let width = preferred_width
+        let width = target
+            .preferred_width()
             .min(area.width.saturating_sub(4))
             .max(28.min(area.width));
+        let inner_width = width.saturating_sub(4);
+        let heading_rows = wrapped_line_count(&heading, inner_width);
+        let message_rows = wrapped_line_count(&message, inner_width);
         let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-        let x = area.width.saturating_sub(width) / 2;
-        let y = desktop_h.saturating_sub(Self::HEIGHT) / 2;
+        let height = Self::height_for(heading_rows, message_rows).min(desktop_h.max(1));
+        let (x, y) = centered_origin(area, width, height);
         Self {
             target,
             heading,
@@ -655,15 +782,75 @@ impl ConfirmDialog {
             x,
             y,
             width,
-            height: Self::HEIGHT,
+            height,
             selected: Self::CANCEL,
         }
     }
 
-    pub(crate) fn item_row(&self, index: usize) -> u16 {
-        self.y + if index == Self::CANCEL { 5 } else { 6 }
+    fn height_for(heading_rows: u16, message_rows: u16) -> u16 {
+        heading_rows
+            .saturating_add(message_rows)
+            .saturating_add(Self::CHROME_ROWS)
     }
 
+    pub(crate) fn heading_rows(&self) -> u16 {
+        wrapped_line_count(&self.heading, self.width.saturating_sub(4))
+    }
+
+    /// Heading rows, clipped so buttons at the bottom remain reachable on short terminals.
+    pub(crate) fn heading_area(&self) -> Rect {
+        let max_rows = if self.height >= Self::CHROME_ROWS {
+            self.height.saturating_sub(5)
+        } else {
+            self.height.saturating_sub(2)
+        };
+        let rows = self.heading_rows().min(max_rows);
+        Rect::new(
+            self.x.saturating_add(2),
+            self.y.saturating_add(1),
+            self.width.saturating_sub(4),
+            rows,
+        )
+    }
+
+    pub(crate) fn message_rows(&self) -> u16 {
+        wrapped_line_count(&self.message, self.width.saturating_sub(4))
+    }
+
+    pub(crate) fn message_top(&self) -> u16 {
+        self.y
+            .saturating_add(1)
+            .saturating_add(self.heading_area().height)
+            .saturating_add(1)
+    }
+
+    /// Rows available for the message once the dialog is clipped to the terminal.
+    pub(crate) fn message_area(&self) -> Rect {
+        let heading_h = self.heading_area().height;
+        let rows = self.message_rows().min(
+            self.height
+                .saturating_sub(heading_h.saturating_add(Self::CHROME_ROWS)),
+        );
+        Rect::new(
+            self.x.saturating_add(2),
+            self.message_top(),
+            self.width.saturating_sub(4),
+            rows,
+        )
+    }
+
+    pub(crate) fn item_row(&self, index: usize) -> u16 {
+        let msg_h = self.message_area().height;
+        let natural_first = if msg_h > 0 {
+            self.message_top().saturating_add(msg_h).saturating_add(1)
+        } else {
+            self.message_top()
+        };
+        let max_first = self.y.saturating_add(self.height.saturating_sub(3));
+        natural_first.min(max_first).saturating_add(index as u16)
+    }
+
+    #[cfg(test)]
     pub(crate) fn contains(&self, x: u16, y: u16) -> bool {
         x >= self.x
             && x < self.x.saturating_add(self.width)
@@ -672,7 +859,13 @@ impl ConfirmDialog {
     }
 
     pub(crate) fn action_at(&self, x: u16, y: u16) -> Option<usize> {
-        if !self.contains(x, y) {
+        let right = self.x.saturating_add(self.width);
+        let bottom = self.y.saturating_add(self.height);
+        if x <= self.x
+            || x >= right.saturating_sub(1)
+            || y <= self.y
+            || y >= bottom.saturating_sub(1)
+        {
             return None;
         }
         if y == self.item_row(Self::CANCEL) {
@@ -689,12 +882,13 @@ impl ConfirmDialog {
     pub(crate) fn relayout(&mut self, area: Rect) {
         let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
         self.width = self
-            .width
+            .target
+            .preferred_width()
             .min(area.width.saturating_sub(2))
             .max(12.min(area.width));
-        self.height = Self::HEIGHT.min(desktop_h.max(1));
-        self.x = area.width.saturating_sub(self.width) / 2;
-        self.y = desktop_h.saturating_sub(self.height) / 2;
+        self.height =
+            Self::height_for(self.heading_rows(), self.message_rows()).min(desktop_h.max(1));
+        (self.x, self.y) = centered_origin(area, self.width, self.height);
     }
 }
 
@@ -720,18 +914,17 @@ pub(crate) enum MenuRow {
 }
 
 impl MenuState {
-    /// Suppresses separators whenever the menu already uses section headers, or on headers
-    /// themselves, so headers act as the sole section dividers.
+    /// Suppresses separators whenever the menu already uses section headers, or on non-action
+    /// rows, so headers act as the sole section dividers.
     fn has_separator_before(items: &[MenuItem], index: usize) -> bool {
         if index == 0 {
             return false;
         }
-        let has_headers = items.iter().any(|item| item.action.is_none());
-        if has_headers {
+        if items.iter().any(MenuItem::is_header) {
             return false;
         }
         let item = &items[index];
-        item.separator_before && item.action.is_some()
+        item.separator_before && item.is_action()
     }
 
     pub(crate) fn rows_for(items: &[MenuItem]) -> Vec<MenuRow> {
@@ -759,7 +952,8 @@ impl MenuState {
             .map(|i| usize::from(display_width(&i.label)))
             .max()
             .unwrap_or(min as usize);
-        (widest as u16 + 4).max(min)
+        let widest = u16::try_from(widest).unwrap_or(u16::MAX);
+        widest.saturating_add(4).max(min)
     }
 
     pub(crate) fn height(&self) -> u16 {
@@ -828,11 +1022,7 @@ impl MenuState {
 
     pub(crate) fn action_at(&self, col: u16, row: u16) -> Option<MenuAction> {
         let idx = self.item_at(col, row)?;
-        let item = self.items.get(idx)?;
-        if !item.enabled {
-            return None;
-        }
-        item.action.clone()
+        self.items.get(idx)?.action_ref().cloned()
     }
 
     pub(crate) fn contains(&self, col: u16, row: u16) -> bool {
@@ -843,7 +1033,8 @@ impl MenuState {
     }
 
     pub(crate) fn item_at(&self, col: u16, row: u16) -> Option<usize> {
-        if col < self.x || col >= self.x.saturating_add(self.width) || row < self.y + 1 {
+        let right = self.x.saturating_add(self.width);
+        if col <= self.x || col >= right.saturating_sub(1) || row < self.y + 1 {
             return None;
         }
         let rel = (row - (self.y + 1)) as usize;
@@ -859,15 +1050,14 @@ impl MenuState {
     /// Re-fits the menu within the current terminal area and clamps `scroll_offset`.
     pub(crate) fn relayout(&mut self, area: Rect) {
         let max_y = area.height.saturating_sub(DOCK_HEIGHT);
-        self.width = self
-            .width
+        let desired_w = Self::compute_width(&self.items, self.kind.min_width());
+        self.width = desired_w
             .min(area.width.saturating_sub(2))
             .max(12.min(area.width));
         let desired_h = Self::content_height(&self.items);
         self.height = desired_h.min(max_y).max(3.min(max_y));
         if self.kind == MenuKind::Help {
-            self.x = area.width.saturating_sub(self.width) / 2;
-            self.y = max_y.saturating_sub(self.height) / 2;
+            (self.x, self.y) = centered_origin(area, self.width, self.height);
         } else {
             self.x = self.x.min(area.width.saturating_sub(self.width));
             self.y = self.y.min(max_y.saturating_sub(self.height));

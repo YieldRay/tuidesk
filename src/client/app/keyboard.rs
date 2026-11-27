@@ -4,7 +4,7 @@ use super::{ClientApp, neighbouring_space};
 use crate::client::geometry::{
     cascade_rects, ordered_window_ids, tile_grid_rects, tile_master_stack_rects,
 };
-use crate::client::model::{ConfirmDialog, KeyRoute, MenuAction, MessageSink};
+use crate::client::model::{ConfirmDialog, KeyRoute, MenuAction, MessageSink, Modal};
 use crate::protocol::{ClientMessage, SnapSlot};
 use crate::terminal_encoding::encode_key_event;
 use anyhow::Result;
@@ -22,6 +22,7 @@ impl ClientApp {
     ) -> Result<bool> {
         let was_window_route = self.key_route() == KeyRoute::Window;
         let had_selection = self.selection.is_some();
+        let dismissed_tooltip = self.dismiss_hover_tooltip();
         let prev_prefix = (self.prefix_enabled, self.prefix_armed);
         let area = Rect::new(0, 0, size.width, size.height);
         match self.key_route() {
@@ -34,40 +35,40 @@ impl ClientApp {
         Ok(!was_window_route
             || self.key_route() != KeyRoute::Window
             || had_selection
+            || dismissed_tooltip
             || (self.prefix_enabled, self.prefix_armed) != prev_prefix)
     }
 
     fn handle_dialog_key(&mut self, key: KeyEvent, sink: &impl MessageSink) -> Result<()> {
+        let plain_char = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         let mut decided: Option<bool> = None;
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('n' | 'N') => decided = Some(false),
-            KeyCode::Char('y' | 'Y') => decided = Some(true),
-            KeyCode::Enter => {
-                decided = self
-                    .dialog
-                    .as_ref()
-                    .map(|d| d.selected == ConfirmDialog::CONFIRM);
-            }
-            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
-                if let Some(dialog) = &mut self.dialog {
+        if let Some(Modal::Dialog(dialog)) = &mut self.modal {
+            match key.code {
+                KeyCode::Esc => decided = Some(false),
+                KeyCode::Char('n' | 'N') if plain_char => decided = Some(false),
+                KeyCode::Char('y' | 'Y') if plain_char => decided = Some(true),
+                KeyCode::Enter => decided = Some(dialog.selected == ConfirmDialog::CONFIRM),
+                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
                     dialog.selected = if dialog.selected == ConfirmDialog::CANCEL {
                         ConfirmDialog::CONFIRM
                     } else {
                         ConfirmDialog::CANCEL
                     };
                 }
+                _ => {}
             }
-            _ => {}
         }
         match decided {
             Some(true) => {
-                if let Some(dialog) = self.dialog.take()
+                if let Some(Modal::Dialog(dialog)) = self.modal.take()
                     && let Some(msg) = self.apply_confirm_target(dialog.target)
                 {
                     sink.send(&msg)?;
                 }
             }
-            Some(false) => self.dialog = None,
+            Some(false) => self.modal = None,
             None => {}
         }
         Ok(())
@@ -76,7 +77,7 @@ impl ClientApp {
     fn handle_rename_key(&mut self, key: KeyEvent, sink: &impl MessageSink) -> Result<()> {
         let mut submit = false;
         let mut cancel = false;
-        if let Some(prompt) = &mut self.rename {
+        if let Some(Modal::Rename(prompt)) = &mut self.modal {
             match key.code {
                 KeyCode::Enter => submit = true,
                 KeyCode::Esc => cancel = true,
@@ -101,14 +102,14 @@ impl ClientApp {
             }
         }
         if submit {
-            if let Some(prompt) = self.rename.take() {
+            if let Some(Modal::Rename(prompt)) = self.modal.take() {
                 sink.send(&ClientMessage::RenameSpace {
                     id: prompt.space,
                     name: prompt.buffer,
                 })?;
             }
         } else if cancel {
-            self.rename = None;
+            self.modal = None;
         }
         Ok(())
     }
@@ -119,25 +120,28 @@ impl ClientApp {
         sink: &impl MessageSink,
         area: Rect,
     ) -> Result<()> {
-        if let Some(menu) = &mut self.menu {
+        if let Some(menu) = self.modal_menu_mut() {
             menu.relayout(area);
         }
+        let plain_char = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         match key.code {
             KeyCode::Esc => self.close_menu(),
-            KeyCode::Up | KeyCode::Char('k') => self.move_menu_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_menu_selection(1),
+            KeyCode::Up => self.move_menu_selection(-1),
+            KeyCode::Down => self.move_menu_selection(1),
+            KeyCode::Char('k') if plain_char => self.move_menu_selection(-1),
+            KeyCode::Char('j') if plain_char => self.move_menu_selection(1),
             KeyCode::PageUp => {
                 let step = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .map(|m| m.viewport_rows().max(1) as isize)
                     .unwrap_or(1);
                 self.scroll_menu(-step);
             }
             KeyCode::PageDown => {
                 let step = self
-                    .menu
-                    .as_ref()
+                    .modal_menu()
                     .map(|m| m.viewport_rows().max(1) as isize)
                     .unwrap_or(1);
                 self.scroll_menu(step);
@@ -378,9 +382,11 @@ impl ClientApp {
     pub(crate) fn handle_paste(&mut self, text: &str, sink: &impl MessageSink) -> Result<bool> {
         let was_window_route = self.key_route() == KeyRoute::Window;
         let had_selection = self.selection.is_some();
+        let dismissed_tooltip = self.dismiss_hover_tooltip();
         let was_armed = self.disarm_prefix();
         match self.key_route() {
             KeyRoute::Window => {
+                self.selection = None;
                 if let Some(win) = self.focused_window() {
                     let data = if win.modes.bracketed_paste {
                         let mut buf = Vec::with_capacity(text.len() + 12);
@@ -395,13 +401,13 @@ impl ClientApp {
                 }
             }
             KeyRoute::Rename => {
-                if let Some(prompt) = &mut self.rename {
+                if let Some(Modal::Rename(prompt)) = &mut self.modal {
                     prompt.paste(text);
                 }
             }
             KeyRoute::Dialog | KeyRoute::Menu | KeyRoute::Desktop => {}
         }
-        Ok(!was_window_route || had_selection || was_armed)
+        Ok(!was_window_route || had_selection || dismissed_tooltip || was_armed)
     }
 
     pub(crate) fn dispatch_menu_action(

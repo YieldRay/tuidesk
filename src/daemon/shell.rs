@@ -15,7 +15,7 @@ pub(crate) fn discover_system_shells() -> Vec<ShellInfo> {
             return;
         }
         let path = Path::new(trimmed);
-        if !path.is_file() {
+        if !path.is_file() || !is_executable_file(path) {
             return;
         }
         let canonical = std::fs::canonicalize(path)
@@ -133,13 +133,39 @@ pub(crate) fn build_shell_command(
         .map(Path::new)
         .filter(|p| p.is_dir())
         .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok());
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .or_else(user_home_dir);
     if let Some(dir) = cwd {
         cmd.cwd(dir);
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     (cmd, title)
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_path: &Path) -> bool {
+    true
+}
+
+fn user_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    let var = "HOME";
+    #[cfg(not(unix))]
+    let var = "USERPROFILE";
+    std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
 }
 
 #[cfg(windows)]

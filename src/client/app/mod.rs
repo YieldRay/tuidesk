@@ -6,18 +6,20 @@ mod menus;
 mod mouse;
 
 use crate::client::clipboard::PaneSelection;
-use crate::client::dock::layout_dock_items;
+use crate::client::dock::{DOCK_SPACE_COLS, DOCK_TITLE_COLS, layout_dock_items};
 use crate::client::geometry::{
     LinkedNeighbor, clamp_linked_resize_delta, compute_resized_rect, compute_unmaximized_drag_rect,
     detect_snap_slot,
 };
+#[cfg(test)]
+use crate::client::model::ConfirmDialog;
 use crate::client::model::{
-    ButtonStyle, ChromeHoverTarget, ConfirmDialog, ConfirmTarget, DockItemAction, DockItemBounds,
-    HintCard, HitRegion, KeyRoute, MenuKind, MenuState, MessageSink, NATIVE_BUTTON_STYLE,
-    PrefixBadge, PrefixKey, RenamePrompt, RenderView, RenderWindowView, ResizeEdges,
-    button_columns, layout_hint_card, scrollback_badge_layout,
+    ButtonStyle, ChromeHoverTarget, ConfirmTarget, DockItemAction, DockItemBounds, HintCard,
+    HitRegion, KeyRoute, MenuKind, MenuState, MessageSink, Modal, NATIVE_BUTTON_STYLE, PrefixBadge,
+    PrefixKey, RenamePrompt, RenderView, RenderWindowView, ResizeEdges, Tooltip, button_columns,
+    layout_hint_card, scrollback_badge_layout, window_title_pill_layout,
 };
-use crate::client::text::{display_width, truncate_display_width};
+use crate::client::text::{display_width, single_line, truncate_display_width};
 use crate::client::{CHROME_TOP, PENDING_GRACE};
 use crate::protocol::{
     ClientMessage, CursorStyle, DOCK_HEIGHT, RectDto, SessionSnapshot, SnapSlot, SpaceId,
@@ -137,6 +139,16 @@ pub(super) enum ClickTarget {
     Pane(WindowId),
 }
 
+/// Dwell state for the hover tooltip that reveals clipped or icon-only chrome labels.
+#[derive(Debug, Clone, Copy)]
+struct HoverReveal {
+    target: ChromeHoverTarget,
+    since: Instant,
+    ready: bool,
+}
+
+const HOVER_TOOLTIP_DELAY: Duration = Duration::from_millis(350);
+
 pub struct ClientApp {
     pub(crate) snapshot: SessionSnapshot,
     cwd: Option<String>,
@@ -144,11 +156,10 @@ pub struct ClientApp {
     selection: Option<PaneSelection>,
     pending_clipboard: Vec<(String, String)>,
     pending_rects: HashMap<WindowId, PendingRect>,
-    menu: Option<MenuState>,
-    dialog: Option<ConfirmDialog>,
-    rename: Option<RenamePrompt>,
+    modal: Option<Modal>,
     desktop_selected: Option<WindowId>,
     hover_point: Option<(u16, u16)>,
+    hover_reveal: Option<HoverReveal>,
     last_click: Option<(ClickTarget, (u16, u16), Instant)>,
     dock_items: Vec<DockItemBounds>,
     status_notice: Option<(String, Instant)>,
@@ -183,11 +194,10 @@ impl ClientApp {
             selection: None,
             pending_clipboard: Vec::new(),
             pending_rects: HashMap::new(),
-            menu: None,
-            dialog: None,
-            rename: None,
+            modal: None,
             desktop_selected: None,
             hover_point: None,
+            hover_reveal: None,
             last_click: None,
             dock_items: Vec::new(),
             status_notice: None,
@@ -241,14 +251,156 @@ impl ClientApp {
         false
     }
 
-    pub(crate) fn next_notice_timeout(&self) -> Option<Duration> {
-        self.status_notice
+    pub(crate) fn next_wakeup_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let notice = self
+            .status_notice
             .as_ref()
-            .map(|(_, exp)| exp.saturating_duration_since(Instant::now()))
+            .map(|(_, exp)| exp.saturating_duration_since(now));
+        let tooltip = self
+            .hover_tooltip_deadline()
+            .map(|deadline| deadline.saturating_duration_since(now));
+        match (notice, tooltip) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(crate) fn hover_tooltip_deadline(&self) -> Option<Instant> {
+        self.hover_reveal
+            .filter(|state| !state.ready)
+            .map(|state| state.since + HOVER_TOOLTIP_DELAY)
+    }
+
+    fn hover_effects_allowed(&self) -> bool {
+        self.modal.is_none() && self.drag.is_none()
+    }
+
+    fn current_reveal_target(&self, area: Rect) -> Option<ChromeHoverTarget> {
+        if !self.hover_effects_allowed() {
+            return None;
+        }
+        self.chrome_hover_target(area, self.hover_point)
+            .filter(|target| self.reveal_tooltip(area, *target).is_some())
+    }
+
+    fn track_hover_reveal(&mut self, area: Rect) {
+        let target = self.current_reveal_target(area);
+        if self.hover_reveal.map(|state| state.target) == target {
+            return;
+        }
+        self.hover_reveal = target.map(|target| HoverReveal {
+            target,
+            since: Instant::now(),
+            ready: false,
+        });
+    }
+
+    /// Drops a tooltip when the layout moves a different element under the pointer.
+    fn revalidate_hover_reveal(&mut self, area: Rect) {
+        let Some(state) = self.hover_reveal else {
+            return;
+        };
+        if self.current_reveal_target(area) != Some(state.target) {
+            self.hover_reveal = None;
+        }
+    }
+
+    /// Makes the hover tooltip visible once its dwell delay has elapsed.
+    pub(crate) fn refresh_hover_tooltip(&mut self, area: Rect, now: Instant) -> bool {
+        if !self.hover_effects_allowed() {
+            self.hover_reveal = None;
+            return false;
+        }
+        let Some(state) = self.hover_reveal else {
+            return false;
+        };
+        if state.ready || now.saturating_duration_since(state.since) < HOVER_TOOLTIP_DELAY {
+            return false;
+        }
+        if self.reveal_tooltip(area, state.target).is_none() {
+            self.hover_reveal = None;
+            return false;
+        }
+        if let Some(state) = &mut self.hover_reveal {
+            state.ready = true;
+        }
+        true
+    }
+
+    pub(super) fn dismiss_hover_tooltip(&mut self) -> bool {
+        self.hover_reveal.take().is_some_and(|state| state.ready)
+    }
+
+    fn dock_tooltip(&self, dock_y: u16, action: DockItemAction, text: String) -> Option<Tooltip> {
+        let item = self.dock_items.iter().find(|item| item.action == action)?;
+        Some(Tooltip {
+            text,
+            anchor: Rect::new(item.x, dock_y, item.width, 1),
+        })
+    }
+
+    fn reveal_tooltip(&self, area: Rect, target: ChromeHoverTarget) -> Option<Tooltip> {
+        match target {
+            ChromeHoverTarget::Dock(action) => {
+                let dock_y = area.height.checked_sub(DOCK_HEIGHT)?;
+                let text = match action {
+                    DockItemAction::Window(id) => {
+                        let text = single_line(&self.window(id)?.title);
+                        (usize::from(display_width(&text)) > DOCK_TITLE_COLS).then_some(text)?
+                    }
+                    DockItemAction::Space(id) => {
+                        let text = single_line(&self.space_by_id(id)?.name);
+                        (usize::from(display_width(&text)) > DOCK_SPACE_COLS).then_some(text)?
+                    }
+                    DockItemAction::Menu => "Menu".into(),
+                    DockItemAction::NewSpace => "New space".into(),
+                    DockItemAction::SpaceOverflow(count) => {
+                        format!("{count} more space{}", if count == 1 { "" } else { "s" })
+                    }
+                    DockItemAction::WindowOverflow(count) => {
+                        format!("{count} more window{}", if count == 1 { "" } else { "s" })
+                    }
+                };
+                self.dock_tooltip(dock_y, action, text)
+            }
+            ChromeHoverTarget::WindowTitleText(id) => {
+                let win = self.window(id)?;
+                let rect = self.effective_rect(win, area);
+                let right = rect.x.saturating_add(rect.width).min(area.width);
+                let width = right.saturating_sub(rect.x);
+                let pill =
+                    window_title_pill_layout(win, rect.x, right, width, NATIVE_BUTTON_STYLE)?;
+                if !pill.clipped {
+                    return None;
+                }
+                Some(Tooltip {
+                    text: pill.full_title,
+                    anchor: Rect::new(
+                        pill.pill_x,
+                        rect.y,
+                        pill.pill_end.saturating_sub(pill.pill_x),
+                        1,
+                    ),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn visible_tooltip(&self, area: Rect) -> Option<Tooltip> {
+        if !self.hover_effects_allowed() {
+            return None;
+        }
+        let state = self.hover_reveal?;
+        if !state.ready {
+            return None;
+        }
+        self.reveal_tooltip(area, state.target)
     }
 
     pub(crate) fn desired_cursor_style(&self) -> CursorStyle {
-        if self.rename.is_some() || self.dialog.is_some() || self.menu.is_some() {
+        if self.modal.is_some() {
             return CursorStyle::Default;
         }
         self.focused_window()
@@ -263,6 +415,7 @@ impl ClientApp {
     /// the renderer.
     pub(crate) fn prepare_render(&mut self, area: Rect) -> RenderView<'_> {
         self.dock_items = layout_dock_items(&self.snapshot, area);
+        self.revalidate_hover_reveal(area);
         self.render_view(area)
     }
 
@@ -270,11 +423,7 @@ impl ClientApp {
     pub(crate) fn render_view(&self, area: Rect) -> RenderView<'_> {
         let visible = self.visible_space_windows();
         let no_visible_windows = visible.is_empty();
-        let hovered_resize = if self.drag.is_none()
-            && self.menu.is_none()
-            && self.dialog.is_none()
-            && self.rename.is_none()
-        {
+        let hovered_resize = if self.hover_effects_allowed() {
             match self.chrome_hover_target(area, self.hover_point) {
                 Some(ChromeHoverTarget::WindowResizeEdge(id, edges)) => Some((id, edges)),
                 _ => None,
@@ -305,7 +454,9 @@ impl ClientApp {
             let (desktop_cols, desktop_rows) = self.effective_desktop_size(area);
             target.rect(desktop_cols, desktop_rows)
         });
-        let hint_card = if no_visible_windows && self.menu.is_none() && self.dialog.is_none() {
+        let hint_card = if no_visible_windows
+            && !matches!(self.modal, Some(Modal::Menu(_) | Modal::Dialog(_)))
+        {
             self.hint_card(area)
         } else {
             None
@@ -326,9 +477,8 @@ impl ClientApp {
             desktop_selected: self.desktop_selected,
             status_notice: self.status_notice.as_ref().map(|(msg, _)| msg.as_str()),
             prefix_badge,
-            menu: self.menu.as_ref(),
-            dialog: self.dialog.as_ref(),
-            rename: self.rename.as_ref(),
+            modal: self.modal.as_ref(),
+            tooltip: self.visible_tooltip(area),
             hint_card,
             snap_preview,
             hovered_resize,
@@ -338,16 +488,17 @@ impl ClientApp {
     }
 
     fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
-        if let Some(prompt) = &self.rename {
-            let (x, y, width, _) = RenamePrompt::layout(area)?;
-            let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
-            let text_budget = width.saturating_sub(6) as usize;
-            let shown = truncate_display_width(&prompt.buffer, text_budget);
-            let cx = x + 4 + display_width(&shown);
-            return (cx < x + width - 1 && y + 2 < desktop_h).then_some((cx, y + 2));
-        }
-        if self.dialog.is_some() || self.menu.is_some() {
-            return None;
+        match &self.modal {
+            Some(Modal::Rename(prompt)) => {
+                let (x, y, width, _) = RenamePrompt::layout(area)?;
+                let desktop_h = area.height.saturating_sub(DOCK_HEIGHT);
+                let text_budget = width.saturating_sub(6) as usize;
+                let shown = truncate_display_width(&prompt.buffer, text_budget);
+                let cx = x + 4 + display_width(&shown);
+                return (cx < x + width - 1 && y + 2 < desktop_h).then_some((cx, y + 2));
+            }
+            Some(Modal::Dialog(_) | Modal::Menu(_)) => return None,
+            None => {}
         }
         let win = self.focused_window()?;
         if win.minimized || win.exited || win.modes.hide_cursor || win.modes.scrollback > 0 {
@@ -375,24 +526,41 @@ impl ClientApp {
         std::mem::take(&mut self.prefix_armed)
     }
 
+    pub(super) fn set_modal(&mut self, modal: Modal) {
+        self.hover_reveal = None;
+        self.modal = Some(modal);
+    }
+
+    pub(super) fn modal_menu(&self) -> Option<&MenuState> {
+        match &self.modal {
+            Some(Modal::Menu(menu)) => Some(menu),
+            _ => None,
+        }
+    }
+
+    pub(super) fn modal_menu_mut(&mut self) -> Option<&mut MenuState> {
+        match &mut self.modal {
+            Some(Modal::Menu(menu)) => Some(menu),
+            _ => None,
+        }
+    }
+
     pub(crate) fn key_route(&self) -> KeyRoute {
-        if self.dialog.is_some() {
-            KeyRoute::Dialog
-        } else if self.rename.is_some() {
-            KeyRoute::Rename
-        } else if self.menu.is_some() {
-            KeyRoute::Menu
-        } else if self.focused_window().is_some() {
-            KeyRoute::Window
-        } else {
-            KeyRoute::Desktop
+        match &self.modal {
+            Some(Modal::Dialog(_)) => KeyRoute::Dialog,
+            Some(Modal::Rename(_)) => KeyRoute::Rename,
+            Some(Modal::Menu(_)) => KeyRoute::Menu,
+            None if self.focused_window().is_some() => KeyRoute::Window,
+            None => KeyRoute::Desktop,
         }
     }
 
     pub(super) fn focused_window(&self) -> Option<&WindowSnapshot> {
+        let active = self.snapshot.active_space;
         self.snapshot
             .focused_window()
             .and_then(|id| self.window(id))
+            .filter(|w| !w.minimized && w.space == active)
     }
 
     /// Windows that belong to the active space, in snapshot order.
@@ -473,9 +641,7 @@ impl ClientApp {
         }
         if space_changed {
             self.desktop_selected = None;
-            self.menu = None;
-            self.dialog = None;
-            self.rename = None;
+            self.modal = None;
             self.drag = None;
             self.selection = None;
         }
@@ -486,18 +652,34 @@ impl ClientApp {
         {
             self.selection = None;
         }
-        if self.menu.as_ref().is_some_and(|m| self.menu_target_gone(m)) {
-            self.menu = None;
+        if let Some(drag) = &self.drag
+            && self
+                .window(drag.id())
+                .is_none_or(|w| w.minimized || w.space != self.snapshot.active_space)
+        {
+            self.drag = None;
         }
-        if let Some(dialog) = &self.dialog {
-            let target_alive = match dialog.target {
+        if let Some(DragState::Resize { linked, .. }) = &mut self.drag {
+            let active_space = self.snapshot.active_space;
+            linked.retain(|n| {
+                self.snapshot
+                    .windows
+                    .iter()
+                    .any(|w| w.id == n.id && !w.minimized && w.space == active_space)
+            });
+        }
+        let modal_stale = match &self.modal {
+            Some(Modal::Menu(m)) => self.menu_target_gone(m),
+            Some(Modal::Dialog(dialog)) => !match dialog.target {
                 ConfirmTarget::Window(id) => self.window(id).is_some(),
                 ConfirmTarget::Space(id) => self.space_by_id(id).is_some(),
                 ConfirmTarget::QuitAll => true,
-            };
-            if !target_alive {
-                self.dialog = None;
-            }
+            },
+            Some(Modal::Rename(prompt)) => self.space_by_id(prompt.space).is_none(),
+            None => false,
+        };
+        if modal_stale {
+            self.modal = None;
         }
         if let Some(id) = self.desktop_selected
             && !self
@@ -507,11 +689,6 @@ impl ClientApp {
                 .any(|w| w.id == id && w.space == self.snapshot.active_space)
         {
             self.desktop_selected = None;
-        }
-        if let Some(prompt) = &self.rename
-            && self.space_by_id(prompt.space).is_none()
-        {
-            self.rename = None;
         }
     }
 
@@ -676,14 +853,7 @@ impl ClientApp {
         if row >= dock_y {
             for item in &self.dock_items {
                 if col >= item.x && col < item.x.saturating_add(item.width) {
-                    return match item.action {
-                        DockItemAction::Menu => HitRegion::DockMenuButton,
-                        DockItemAction::Space(id) => HitRegion::DockSpaceChip(id),
-                        DockItemAction::SpaceOverflow(_) => HitRegion::DockSpaceOverflow,
-                        DockItemAction::NewSpace => HitRegion::DockNewSpace,
-                        DockItemAction::Window(id) => HitRegion::DockWindowItem(id),
-                        DockItemAction::WindowOverflow(_) => HitRegion::DockWindowOverflow,
-                    };
+                    return HitRegion::Dock(item.action);
                 }
             }
             return HitRegion::DesktopBackground;
@@ -699,20 +869,24 @@ impl ClientApp {
         visible.sort_by_key(|a| std::cmp::Reverse(a.z_order));
 
         for win in visible {
-            let r = self.effective_rect(win, area);
-            if col < r.x
-                || row < r.y
-                || col >= r.x.saturating_add(r.width)
-                || row >= r.y.saturating_add(r.height)
-            {
+            let full_r = self.effective_rect(win, area);
+            let right = full_r.x.saturating_add(full_r.width).min(area.width);
+            let bottom = full_r.y.saturating_add(full_r.height).min(dock_y);
+            if col < full_r.x || row < full_r.y || col >= right || row >= bottom {
                 continue;
             }
+            let r = RectDto {
+                x: full_r.x,
+                y: full_r.y,
+                width: right.saturating_sub(full_r.x),
+                height: bottom.saturating_sub(full_r.y),
+            };
 
             let rx = col - r.x;
             let ry = row - r.y;
             let on_left = rx == 0;
-            let on_right = col + 1 == r.x.saturating_add(r.width);
-            let on_bottom = row + 1 == r.y.saturating_add(r.height);
+            let on_right = col + 1 == right;
+            let on_bottom = row + 1 == bottom;
             let on_top = ry == 0;
 
             if on_top && (on_left || on_right) {
@@ -728,7 +902,7 @@ impl ClientApp {
             }
             if on_bottom
                 && let Some((_, start_x, end_x, badge_row)) = scrollback_badge_layout(
-                    r,
+                    full_r,
                     win.modes.scrollback,
                     win.modes.scrollback_len,
                     area.width,
@@ -869,12 +1043,16 @@ impl ClientApp {
 
     #[cfg(test)]
     pub(crate) fn close_dialog(&mut self) {
-        self.dialog = None;
+        if matches!(self.modal, Some(Modal::Dialog(_))) {
+            self.modal = None;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn close_rename(&mut self) {
-        self.rename = None;
+        if matches!(self.modal, Some(Modal::Rename(_))) {
+            self.modal = None;
+        }
     }
 
     #[cfg(test)]
@@ -894,17 +1072,23 @@ impl ClientApp {
 
     #[cfg(test)]
     pub(crate) fn menu(&self) -> Option<&MenuState> {
-        self.menu.as_ref()
+        self.modal_menu()
     }
 
     #[cfg(test)]
     pub(crate) fn dialog(&self) -> Option<&ConfirmDialog> {
-        self.dialog.as_ref()
+        match &self.modal {
+            Some(Modal::Dialog(dialog)) => Some(dialog),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn rename(&self) -> Option<&RenamePrompt> {
-        self.rename.as_ref()
+        match &self.modal {
+            Some(Modal::Rename(prompt)) => Some(prompt),
+            _ => None,
+        }
     }
 
     #[cfg(test)]

@@ -28,7 +28,7 @@ pub(crate) fn detect_snap_slot(
     let at_left = mouse_x == 0;
     let at_right = mouse_x >= desktop_cols.saturating_sub(1);
     let near_top = mouse_y <= 1;
-    let near_bottom = mouse_y >= usable_rows.saturating_sub(2) && mouse_y < usable_rows;
+    let near_bottom = mouse_y >= usable_rows.saturating_sub(2);
 
     if can_quarter {
         if at_left && near_top {
@@ -285,12 +285,7 @@ pub(crate) fn tile_master_stack_rects(
     let cols_total = desktop_cols.max(MIN_WINDOW_WIDTH);
 
     if count == 1 {
-        return vec![RectDto {
-            x: 0,
-            y: 0,
-            width: cols_total,
-            height: usable_rows,
-        }];
+        return vec![RectDto::new(0, 0, cols_total, usable_rows)];
     }
 
     // If too narrow for two columns, stack vertically in one column.
@@ -299,13 +294,8 @@ pub(crate) fn tile_master_stack_rects(
             .map(|row| {
                 let y0 = (row * usable_rows as usize / count) as u16;
                 let y1 = ((row + 1) * usable_rows as usize / count) as u16;
-                RectDto {
-                    x: 0,
-                    y: y0,
-                    width: cols_total,
-                    height: y1.saturating_sub(y0),
-                }
-                .clamp_to_desktop(desktop_cols, desktop_rows)
+                RectDto::new(0, y0, cols_total, y1.saturating_sub(y0))
+                    .clamp_to_desktop(desktop_cols, desktop_rows)
             })
             .collect();
     }
@@ -319,25 +309,14 @@ pub(crate) fn tile_master_stack_rects(
 
     let mut rects = Vec::with_capacity(count);
     rects.push(
-        RectDto {
-            x: 0,
-            y: 0,
-            width: master_w,
-            height: usable_rows,
-        }
-        .clamp_to_desktop(desktop_cols, desktop_rows),
+        RectDto::new(0, 0, master_w, usable_rows).clamp_to_desktop(desktop_cols, desktop_rows),
     );
     for idx in 0..stack_count {
         let y0 = (idx * usable_rows as usize / stack_count) as u16;
         let y1 = ((idx + 1) * usable_rows as usize / stack_count) as u16;
         rects.push(
-            RectDto {
-                x: master_w,
-                y: y0,
-                width: stack_w,
-                height: y1.saturating_sub(y0),
-            }
-            .clamp_to_desktop(desktop_cols, desktop_rows),
+            RectDto::new(master_w, y0, stack_w, y1.saturating_sub(y0))
+                .clamp_to_desktop(desktop_cols, desktop_rows),
         );
     }
     rects

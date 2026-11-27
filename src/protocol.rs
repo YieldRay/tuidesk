@@ -19,6 +19,15 @@ pub struct RectDto {
 }
 
 impl RectDto {
+    pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     /// Terminal grid size for a window frame: one border row and column per side.
     pub fn inner_size(self) -> (u16, u16) {
         let cols = self.width.saturating_sub(2).max(1);
@@ -80,8 +89,14 @@ impl RectDto {
         let height = (((usable_rows as u32 * 72) / 100) as u16)
             .max(26.min(usable_rows.saturating_sub(2)))
             .clamp(MIN_WINDOW_HEIGHT, max_h);
-        let x = (2 + step * 3).min(desktop_cols.saturating_sub(width));
-        let y = (1 + step * 2).min(usable_rows.saturating_sub(height));
+        let x = step
+            .saturating_mul(3)
+            .saturating_add(2)
+            .min(desktop_cols.saturating_sub(width));
+        let y = step
+            .saturating_mul(2)
+            .saturating_add(1)
+            .min(usable_rows.saturating_sub(height));
         Self {
             x,
             y,
@@ -119,54 +134,14 @@ impl SnapSlot {
         let bottom_h = usable_rows.saturating_sub(top_h);
 
         let raw = match self {
-            Self::Left => RectDto {
-                x: 0,
-                y: 0,
-                width: left_w,
-                height: usable_rows,
-            },
-            Self::Right => RectDto {
-                x: left_w,
-                y: 0,
-                width: right_w,
-                height: usable_rows,
-            },
-            Self::Top => RectDto {
-                x: 0,
-                y: 0,
-                width: cols,
-                height: top_h,
-            },
-            Self::Bottom => RectDto {
-                x: 0,
-                y: top_h,
-                width: cols,
-                height: bottom_h,
-            },
-            Self::TopLeft => RectDto {
-                x: 0,
-                y: 0,
-                width: left_w,
-                height: top_h,
-            },
-            Self::TopRight => RectDto {
-                x: left_w,
-                y: 0,
-                width: right_w,
-                height: top_h,
-            },
-            Self::BottomLeft => RectDto {
-                x: 0,
-                y: top_h,
-                width: left_w,
-                height: bottom_h,
-            },
-            Self::BottomRight => RectDto {
-                x: left_w,
-                y: top_h,
-                width: right_w,
-                height: bottom_h,
-            },
+            Self::Left => RectDto::new(0, 0, left_w, usable_rows),
+            Self::Right => RectDto::new(left_w, 0, right_w, usable_rows),
+            Self::Top => RectDto::new(0, 0, cols, top_h),
+            Self::Bottom => RectDto::new(0, top_h, cols, bottom_h),
+            Self::TopLeft => RectDto::new(0, 0, left_w, top_h),
+            Self::TopRight => RectDto::new(left_w, 0, right_w, top_h),
+            Self::BottomLeft => RectDto::new(0, top_h, left_w, bottom_h),
+            Self::BottomRight => RectDto::new(left_w, top_h, right_w, bottom_h),
         };
         raw.clamp_to_desktop(desktop_cols, desktop_rows)
     }
@@ -178,14 +153,15 @@ pub struct ShellInfo {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CellColor {
+    #[default]
     Default,
     Indexed(u8),
     Rgb(u8, u8, u8),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CellSnapshot {
     pub text: String,
     pub fg: CellColor,
@@ -198,8 +174,9 @@ pub struct CellSnapshot {
     pub wide_continuation: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MouseMode {
+    #[default]
     None,
     Press,
     PressRelease,
@@ -207,10 +184,11 @@ pub enum MouseMode {
     AnyMotion,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MouseEncoding {
     Default,
     Utf8,
+    #[default]
     Sgr,
 }
 
@@ -226,7 +204,7 @@ pub enum CursorStyle {
     SteadyBar,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TerminalModes {
     pub cursor_row: u16,
     pub cursor_col: u16,
@@ -399,6 +377,12 @@ const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> io::Result<()> {
     let payload =
         postcard::to_stdvec(msg).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if payload.len() > MAX_IPC_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC frame exceeds 64 MiB limit",
+        ));
+    }
     let len: u32 = payload
         .len()
         .try_into()
@@ -432,9 +416,12 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
 
 mod rle_cells {
     use super::CellSnapshot;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serialize, Serializer};
+    use std::fmt;
 
     const MAX_CELLS: usize = 1_000_000;
+    const MAX_EXPANDED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
     pub fn serialize<S: Serializer>(cells: &[CellSnapshot], ser: S) -> Result<S::Ok, S::Error> {
         let mut runs: Vec<(u16, &CellSnapshot)> = Vec::new();
@@ -455,27 +442,52 @@ mod rle_cells {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<CellSnapshot>, D::Error> {
-        let runs: Vec<(u16, CellSnapshot)> = Vec::deserialize(de)?;
-        let total = runs
-            .iter()
-            .try_fold(0usize, |acc, (count, _)| {
-                acc.checked_add(usize::from(*count))
-            })
-            .ok_or_else(|| serde::de::Error::custom("cell grid count overflow"))?;
-        if total > MAX_CELLS {
-            return Err(serde::de::Error::custom("cell grid exceeds maximum size"));
-        }
-        let mut cells = Vec::with_capacity(total);
-        for (count, cell) in runs {
-            if count == 0 {
-                return Err(serde::de::Error::custom("zero-length cell RLE run"));
+        struct RleVisitor;
+
+        impl<'de> Visitor<'de> for RleVisitor {
+            type Value = Vec<CellSnapshot>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of (count, CellSnapshot) runs")
             }
-            for _ in 1..count {
-                cells.push(cell.clone());
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut cells = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                let mut total_text_bytes = 0usize;
+                while let Some((count, cell)) = seq.next_element::<(u16, CellSnapshot)>()? {
+                    if count == 0 {
+                        return Err(de::Error::custom("zero-length cell RLE run"));
+                    }
+                    let count = usize::from(count);
+                    let next_len = cells
+                        .len()
+                        .checked_add(count)
+                        .ok_or_else(|| de::Error::custom("cell grid count overflow"))?;
+                    if next_len > MAX_CELLS {
+                        return Err(de::Error::custom("cell grid exceeds maximum size"));
+                    }
+                    let run_text_bytes = cell
+                        .text
+                        .len()
+                        .checked_mul(count)
+                        .ok_or_else(|| de::Error::custom("cell text byte count overflow"))?;
+                    total_text_bytes = total_text_bytes
+                        .checked_add(run_text_bytes)
+                        .ok_or_else(|| de::Error::custom("cell text byte count overflow"))?;
+                    if total_text_bytes > MAX_EXPANDED_TEXT_BYTES {
+                        return Err(de::Error::custom("cell grid text exceeds maximum size"));
+                    }
+                    cells.reserve(count);
+                    for _ in 1..count {
+                        cells.push(cell.clone());
+                    }
+                    cells.push(cell);
+                }
+                Ok(cells)
             }
-            cells.push(cell);
         }
-        Ok(cells)
+
+        de.deserialize_seq(RleVisitor)
     }
 }
 
@@ -505,11 +517,8 @@ mod tests {
                         CellColor::Default
                     },
                     bold: r == 0,
-                    dim: false,
-                    italic: false,
                     underline: c == 0,
-                    inverse: false,
-                    wide_continuation: false,
+                    ..CellSnapshot::default()
                 });
             }
         }
@@ -583,5 +592,27 @@ mod tests {
             }
             other => panic!("expected Snapshot, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cascade_step_saturates_without_overflow_and_rle_rejects_text_amplification() {
+        let rect = RectDto::cascade_step(u16::MAX, 120, 36);
+        assert!(rect.width >= MIN_WINDOW_WIDTH);
+        assert!(rect.height >= MIN_WINDOW_HEIGHT);
+
+        // A single RLE run with a 1 KiB cell repeated 20,000 times (~20 MiB expanded text)
+        // must be rejected during streaming deserialization.
+        let big_cell = CellSnapshot {
+            text: "x".repeat(1024),
+            ..CellSnapshot::default()
+        };
+        let payload = postcard::to_stdvec(&vec![(20_000u16, big_cell)]).unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(&payload);
+        // Wrap in a WindowSnapshot-shaped RLE field directly via postcard deserializer.
+        let res: Result<Vec<CellSnapshot>, _> =
+            rle_cells::deserialize(&mut postcard::Deserializer::from_bytes(&payload));
+        assert!(res.is_err(), "oversized RLE text expansion must fail");
     }
 }

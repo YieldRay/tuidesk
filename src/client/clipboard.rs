@@ -51,21 +51,39 @@ pub(crate) fn word_bounds_at(win: &WindowSnapshot, col: u16, row: u16) -> Option
         return None;
     }
     let row_start = row as usize * win.cols as usize;
+    let is_continuation = |c: u16| -> bool {
+        win.cells
+            .get(row_start + c as usize)
+            .is_some_and(|cell| cell.wide_continuation)
+    };
     let cell_text = |c: u16| -> &str {
         win.cells
             .get(row_start + c as usize)
             .map(|cell| cell.text.as_str())
             .unwrap_or("")
     };
+    // Double-clicking the trailing cell of a wide glyph targets the glyph itself.
+    let col = if is_continuation(col) && col > 0 {
+        col - 1
+    } else {
+        col
+    };
     if !is_word_cell(cell_text(col)) {
         return None;
     }
+    let is_word_or_cont = |c: u16| -> bool {
+        if is_continuation(c) {
+            c > 0 && is_word_cell(cell_text(c - 1))
+        } else {
+            is_word_cell(cell_text(c))
+        }
+    };
     let mut left = col;
-    while left > 0 && is_word_cell(cell_text(left - 1)) {
+    while left > 0 && is_word_or_cont(left - 1) {
         left -= 1;
     }
     let mut right = col;
-    while right + 1 < win.cols && is_word_cell(cell_text(right + 1)) {
+    while right + 1 < win.cols && is_word_or_cont(right + 1) {
         right += 1;
     }
     Some((left, right))
@@ -81,7 +99,8 @@ pub(crate) fn extract_selected_text(win: &WindowSnapshot, selection: PaneSelecti
     let last_row = er.min(win.rows.saturating_sub(1));
     let mut lines = Vec::new();
     for row in sr..=last_row {
-        let c_start = if row == sr { sc } else { 0 };
+        let row_start = row as usize * win.cols as usize;
+        let mut c_start = if row == sr { sc } else { 0 };
         let c_end = if row == er {
             ec.min(win.cols.saturating_sub(1))
         } else {
@@ -91,10 +110,18 @@ pub(crate) fn extract_selected_text(win: &WindowSnapshot, selection: PaneSelecti
             lines.push(String::new());
             continue;
         }
+        // If selection starts on the continuation half of a wide glyph, include the leading cell.
+        if c_start > 0
+            && win
+                .cells
+                .get(row_start + c_start as usize)
+                .is_some_and(|cell| cell.wide_continuation)
+        {
+            c_start -= 1;
+        }
         let mut line = String::new();
         for col in c_start..=c_end {
-            let idx = row as usize * win.cols as usize + col as usize;
-            let Some(cell) = win.cells.get(idx) else {
+            let Some(cell) = win.cells.get(row_start + col as usize) else {
                 continue;
             };
             if cell.wide_continuation {
@@ -135,11 +162,19 @@ pub(crate) fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Writes an OSC 52 clipboard sequence (`\x1b]52;<target>;<base64>\x07`) to the host terminal.
+/// Rejects non-base64 payloads (e.g. control bytes or `?` clipboard-read queries) as defense
+/// in depth so arbitrary bytes can never escape the OSC framing.
 pub(crate) fn write_osc52(
     writer: &mut impl Write,
     target: &str,
     base64_data: &str,
 ) -> io::Result<()> {
+    if !base64_data
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Ok(());
+    }
     let sanitized_target: String = target
         .chars()
         .filter(|c| matches!(c, 'c' | 'p' | 'q' | 's' | '0'..='7'))

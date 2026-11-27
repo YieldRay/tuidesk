@@ -85,6 +85,42 @@ impl Drop for TestDaemon {
     }
 }
 
+fn send_attach(client: &mut interprocess::local_socket::Stream, cols: u16, rows: u16) {
+    write_frame(
+        client,
+        &ClientMessage::Attach {
+            desktop_cols: cols,
+            desktop_rows: rows,
+            cwd: None,
+        },
+    )
+    .unwrap();
+}
+
+fn send_create_window(client: &mut interprocess::local_socket::Stream) {
+    write_frame(
+        client,
+        &ClientMessage::CreateWindow {
+            rect: None,
+            shell_path: None,
+            space: None,
+            cwd: None,
+        },
+    )
+    .unwrap();
+}
+
+fn send_pty_input(client: &mut interprocess::local_socket::Stream, id: u64, data: &[u8]) {
+    write_frame(
+        client,
+        &ClientMessage::PtyInput {
+            id,
+            data: data.to_vec(),
+        },
+    )
+    .unwrap();
+}
+
 fn read_snapshot_until(
     client: &mut interprocess::local_socket::Stream,
     request_first: bool,
@@ -133,14 +169,7 @@ fn window_text(cells: &[CellSnapshot]) -> String {
 fn hash_cells_distinguishes_grid_dimensions_and_cell_boundaries() {
     let cell = |text: &str| CellSnapshot {
         text: text.to_string(),
-        fg: CellColor::Default,
-        bg: CellColor::Default,
-        bold: false,
-        dim: false,
-        italic: false,
-        underline: false,
-        inverse: false,
-        wide_continuation: false,
+        ..CellSnapshot::default()
     };
     let a = vec![cell("a"), cell("b"), cell("c"), cell("d")];
     assert_ne!(
@@ -183,15 +212,7 @@ fn shell_discovery_skips_nologin_and_deduplicates() {
 fn spaces_isolate_windows_and_remember_focus() {
     let mut harness = TestDaemon::start("spaces");
     let client = &mut harness.client;
-    write_frame(
-        client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(client, 100, 30);
     let first = read_snapshot_until(client, true, |s| s.windows.len() == 1);
     assert_eq!(first.spaces.len(), 1);
     assert_eq!(first.active_space, first.spaces[0].id);
@@ -213,16 +234,7 @@ fn spaces_isolate_windows_and_remember_focus() {
         "inactive spaces must not ship terminal grids"
     );
 
-    write_frame(
-        client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(client);
     let two_windows = read_snapshot_until(client, true, |s| s.windows.len() == 2);
     let second_window = two_windows
         .windows
@@ -289,16 +301,7 @@ fn spaces_isolate_windows_and_remember_focus() {
     write_frame(client, &ClientMessage::CreateSpace { name: None }).unwrap();
     let third = read_snapshot_until(client, true, |s| s.spaces.len() == 2);
     let space_three = third.spaces.iter().find(|s| s.id != space_two).unwrap().id;
-    write_frame(
-        client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(client);
     let populated = read_snapshot_until(client, true, |s| s.windows.len() == 3);
     assert_eq!(populated.active_space, space_three);
     assert_eq!(
@@ -328,28 +331,13 @@ fn spaces_isolate_windows_and_remember_focus() {
 #[test]
 fn pty_process_persists_across_client_disconnect_and_reconnect() {
     let mut harness = TestDaemon::start("persist");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
 
     let snap1 = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
     assert!(!snap1.available_shells.is_empty());
     let first_id = snap1.windows[0].id;
 
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: first_id,
-            data: b"echo PERSIST_MARKER_42\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, first_id, b"echo PERSIST_MARKER_42\n");
 
     let echoed = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows
@@ -358,16 +346,7 @@ fn pty_process_persists_across_client_disconnect_and_reconnect() {
     });
     assert!(window_text(&echoed.windows[0].cells).contains("PERSIST_MARKER_42"));
 
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(&mut harness.client);
     write_frame(
         &mut harness.client,
         &ClientMessage::SetMinimized {
@@ -384,15 +363,7 @@ fn pty_process_persists_across_client_disconnect_and_reconnect() {
     harness.client =
         interprocess::local_socket::Stream::connect(harness.endpoint.to_socket_name().unwrap())
             .unwrap();
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 110,
-            desktop_rows: 34,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 110, 34);
 
     let snap2 = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 2);
     let resumed_first = snap2.windows.iter().find(|w| w.id == first_id).unwrap();
@@ -437,27 +408,11 @@ fn query_and_discovery_report_live_sessions_without_spawning() {
     let mut d1 = TestDaemon::start_named_in_dir("alpha", &state_dir, false);
     let mut d2 = TestDaemon::start_named_in_dir("beta/work", &state_dir, false);
 
-    write_frame(
-        &mut d1.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut d1.client, 100, 30);
     let snap1 = read_snapshot_until(&mut d1.client, false, |s| s.windows.len() == 1);
     assert_eq!(snap1.session_name, "alpha");
 
-    write_frame(
-        &mut d2.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut d2.client, 100, 30);
     let _ = read_snapshot_until(&mut d2.client, false, |s| s.windows.len() == 1);
     write_frame(&mut d2.client, &ClientMessage::CreateSpace { name: None }).unwrap();
     let snap2 = read_snapshot_until(&mut d2.client, true, |s| s.spaces.len() == 2);
@@ -489,40 +444,16 @@ fn query_and_discovery_report_live_sessions_without_spawning() {
 #[test]
 fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
     let mut harness = TestDaemon::start("exit_hold");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
     let initial = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
     let fail_win = initial.windows[0].id;
 
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(&mut harness.client);
     let two = read_snapshot_until(&mut harness.client, true, |s| s.windows.len() == 2);
     let clean_win = two.windows.iter().find(|w| w.id != fail_win).unwrap().id;
 
     // Exit clean_win with code 0: it should auto-close after the ~200ms grace period.
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: clean_win,
-            data: b"exit 0\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, clean_win, b"exit 0\n");
     let after_clean = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows.iter().all(|w| w.id != clean_win)
     });
@@ -530,14 +461,11 @@ fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
     assert_eq!(after_clean.windows[0].id, fail_win);
 
     // Exit fail_win with non-zero status: it must stay open with exited = true and exit_code = Some(7).
-    write_frame(
+    send_pty_input(
         &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: fail_win,
-            data: b"echo ERR_VISIBLE_42; exit 7\n".to_vec(),
-        },
-    )
-    .unwrap();
+        fail_win,
+        b"echo ERR_VISIBLE_42; exit 7\n",
+    );
     let held = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows
             .iter()
@@ -590,28 +518,13 @@ fn nonzero_exit_holds_window_open_while_clean_exit_auto_closes() {
 #[test]
 fn background_bell_sets_alert_and_focus_clears_it() {
     let mut harness = TestDaemon::start("bell_alert");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
     let first = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
     let win1 = first.windows[0].id;
     let space1 = first.active_space;
 
     // A bell in the currently focused window must NOT raise an alert.
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: win1,
-            data: b"printf '\\aBELL_FOCUSED\\n'\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, win1, b"printf '\\aBELL_FOCUSED\\n'\n");
     let focused_bell = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows
             .iter()
@@ -627,28 +540,12 @@ fn background_bell_sets_alert_and_focus_clears_it() {
     );
 
     // Create a second window so win1 becomes unfocused, then ring the bell in win1.
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(&mut harness.client);
     let two = read_snapshot_until(&mut harness.client, true, |s| s.windows.len() == 2);
     let win2 = two.windows.iter().find(|w| w.id != win1).unwrap().id;
     assert_eq!(two.focused_window(), Some(win2));
 
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: win1,
-            data: b"printf '\\a'\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, win1, b"printf '\\a'\n");
     let alerted = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows.iter().any(|w| w.id == win1 && w.has_alert)
     });
@@ -691,14 +588,7 @@ fn background_bell_sets_alert_and_focus_clears_it() {
     let on_space2 = read_snapshot_until(&mut harness.client, true, |s| s.spaces.len() == 2);
     assert_ne!(on_space2.active_space, space1);
 
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: win1,
-            data: b"printf '\\a'\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, win1, b"printf '\\a'\n");
     let cross_space_alert = read_snapshot_until(&mut harness.client, false, |s| {
         s.windows.iter().any(|w| w.id == win1 && w.has_alert)
     });
@@ -737,40 +627,16 @@ fn background_bell_sets_alert_and_focus_clears_it() {
 #[test]
 fn background_busy_to_idle_transition_raises_alert() {
     let mut harness = TestDaemon::start("busy_alert");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
     let first = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
     let win1 = first.windows[0].id;
 
     // Open a second window so win1 is in the background.
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::CreateWindow {
-            rect: None,
-            shell_path: None,
-            space: None,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_create_window(&mut harness.client);
     let _ = read_snapshot_until(&mut harness.client, true, |s| s.windows.len() == 2);
 
     // Run a short foreground command in the unfocused window: busy -> true, then idle -> has_alert.
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: win1,
-            data: b"sleep 0.35\n".to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, win1, b"sleep 0.35\n");
 
     // First observe win1 become busy.
     let _ = read_snapshot_until(&mut harness.client, false, |s| {
@@ -832,15 +698,7 @@ fn background_busy_to_idle_transition_raises_alert() {
 #[test]
 fn reattaching_on_empty_active_space_does_not_spawn_extra_window() {
     let mut harness = TestDaemon::start("reattach");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
     let _ = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
 
     // Create a second empty space and leave it active.
@@ -863,15 +721,7 @@ fn reattaching_on_empty_active_space_does_not_spawn_extra_window() {
             .client
             .set_recv_timeout(Some(Duration::from_millis(250)));
     }
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
 
     let reattached = read_snapshot_until(&mut harness.client, false, |s| s.active_space == space2);
     assert_eq!(
@@ -912,14 +762,7 @@ fn windows_inherit_client_cwd_and_forward_cursor_style_and_osc52() {
 
     // Confirm shell started in the client's working directory and emits DECSCUSR + OSC 52.
     let cmd = "pwd; printf '\\033[6 q\\033]52;c;aGVsbG8=\\007'\r".as_bytes();
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::PtyInput {
-            id: win_id,
-            data: cmd.to_vec(),
-        },
-    )
-    .unwrap();
+    send_pty_input(&mut harness.client, win_id, cmd);
 
     let mut saw_clipboard = false;
     let mut saw_cursor_and_cwd = false;
@@ -970,15 +813,7 @@ fn windows_inherit_client_cwd_and_forward_cursor_style_and_osc52() {
 #[test]
 fn snapped_window_preserves_restore_rect_and_reflows_on_desktop_resize() {
     let mut harness = TestDaemon::start("snap");
-    write_frame(
-        &mut harness.client,
-        &ClientMessage::Attach {
-            desktop_cols: 100,
-            desktop_rows: 30,
-            cwd: None,
-        },
-    )
-    .unwrap();
+    send_attach(&mut harness.client, 100, 30);
     let initial = read_snapshot_until(&mut harness.client, false, |s| !s.windows.is_empty());
     let win_id = initial.windows[0].id;
     let orig_rect = initial.windows[0].rect;
@@ -1022,12 +857,7 @@ fn snapped_window_preserves_restore_rect_and_reflows_on_desktop_resize() {
     assert_eq!(w2.restore_rect, Some(orig_rect));
 
     // Moving the window freely clears snap and restore_rect.
-    let free_rect = RectDto {
-        x: 10,
-        y: 4,
-        width: 50,
-        height: 15,
-    };
+    let free_rect = RectDto::new(10, 4, 50, 15);
     write_frame(
         &mut harness.client,
         &ClientMessage::MoveResizeWindow {
@@ -1072,12 +902,7 @@ fn client_outbox_coalesces_snapshots_while_preserving_elided_cells_and_control_o
             id: 1,
             space: 1,
             title: "sh".into(),
-            rect: RectDto {
-                x: 0,
-                y: 0,
-                width: 22,
-                height: 6,
-            },
+            rect: RectDto::new(0, 0, 22, 6),
             restore_rect: None,
             snap: None,
             minimized: false,
@@ -1192,7 +1017,7 @@ fn vt_callbacks_track_decset_2026_synchronized_output() {
         pending_responses: Vec::new(),
         pending_clipboard: Vec::new(),
         bell_rung: false,
-        sync_update_active: false,
+        sync_update_since: None,
     };
     let mut parser = vt100::Parser::new_with_callbacks(
         NonZeroU16::new(24).unwrap(),
@@ -1200,9 +1025,92 @@ fn vt_callbacks_track_decset_2026_synchronized_output() {
         0,
         callbacks,
     );
-    assert!(!parser.callbacks().sync_update_active);
+    assert!(parser.callbacks().sync_update_since.is_none());
     parser.process(b"\x1b[?2026hhello");
-    assert!(parser.callbacks().sync_update_active);
+    assert!(parser.callbacks().sync_update_since.is_some());
     parser.process(b" world\x1b[?2026l");
-    assert!(!parser.callbacks().sync_update_active);
+    assert!(parser.callbacks().sync_update_since.is_none());
+}
+
+#[test]
+fn client_outbox_bounds_clipboard_events_without_dropping_shutdown() {
+    use crate::daemon::state::ClientOutbox;
+
+    let outbox = ClientOutbox::new();
+    for i in 0..100 {
+        assert!(outbox.send(ServerMessage::CopyToClipboard {
+            target: "c".into(),
+            data: format!("item{i}"),
+        }));
+    }
+    assert!(outbox.send(ServerMessage::ShuttingDown));
+    outbox.close();
+
+    let mut received = Vec::new();
+    while let Some(msg) = outbox.recv() {
+        received.push(msg);
+    }
+    assert!(
+        received.len() <= 65,
+        "outbox control queue must be bounded, got {}",
+        received.len()
+    );
+    assert!(matches!(received.last(), Some(ServerMessage::ShuttingDown)));
+}
+
+#[cfg(unix)]
+#[test]
+fn request_snapshot_probe_does_not_clear_alerts_or_corrupt_attached_client() {
+    let mut harness = TestDaemon::start("prb");
+    send_attach(&mut harness.client, 100, 30);
+    let snap = read_snapshot_until(&mut harness.client, false, |s| s.windows.len() == 1);
+    let win1 = snap.windows[0].id;
+
+    // Create a second window so win1 is unfocused and can hold an alert.
+    send_create_window(&mut harness.client);
+    let snap2 = read_snapshot_until(&mut harness.client, true, |s| s.windows.len() == 2);
+    let win2 = snap2.windows.iter().find(|w| w.id != win1).unwrap().id;
+
+    // Ring the bell on unfocused win1 and wait until attached client sees the alert.
+    send_pty_input(&mut harness.client, win1, b"printf '\\a'\n");
+    let alerted = read_snapshot_until(&mut harness.client, false, |s| {
+        s.windows.iter().any(|w| w.id == win1 && w.has_alert)
+    });
+    assert!(alerted.windows.iter().any(|w| w.id == win1 && w.has_alert));
+
+    // Extreme scroll deltas must not panic the daemon.
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::ScrollWindow {
+            id: win2,
+            delta: i32::MAX,
+        },
+    )
+    .unwrap();
+    write_frame(
+        &mut harness.client,
+        &ClientMessage::ScrollWindow {
+            id: win2,
+            delta: i32::MIN,
+        },
+    )
+    .unwrap();
+
+    // Probe from a separate unattached connection (`tuidesk list`/`sessions` path).
+    let probed = query_running_session(&harness.endpoint)
+        .unwrap()
+        .expect("probe snapshot");
+    assert!(probed.windows.iter().any(|w| w.id == win1 && w.has_alert));
+
+    // Subsequent output on win2 must still reach the attached client without dropped cells.
+    send_pty_input(&mut harness.client, win2, b"echo PROBE_OK_MARKER\n");
+    let after = read_snapshot_until(&mut harness.client, false, |s| {
+        s.windows
+            .iter()
+            .find(|w| w.id == win2)
+            .is_some_and(|w| window_text(&w.cells).contains("PROBE_OK_MARKER"))
+    });
+    assert!(after.windows.iter().any(|w| w.id == win1 && w.has_alert));
+
+    harness.shutdown();
 }

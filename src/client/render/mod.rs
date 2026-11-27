@@ -6,11 +6,11 @@ mod window;
 
 pub(crate) use dock::render_dock;
 #[cfg(test)]
-pub(crate) use overlays::{render_dialog, render_menu, render_rename_prompt};
+pub(crate) use overlays::{render_dialog, render_menu, render_rename_prompt, render_tooltip};
 pub(crate) use window::render_window;
 
 use crate::client::ACCENT;
-use crate::client::model::{NATIVE_BUTTON_STYLE, RenderView};
+use crate::client::model::{Modal, NATIVE_BUTTON_STYLE, RenderView};
 use crate::protocol::{DOCK_HEIGHT, RectDto};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -146,13 +146,24 @@ pub(crate) fn render_desktop(buf: &mut Buffer, area: Rect, view: &RenderView<'_>
     }
 
     render_dock(buf, area, view);
-    if let Some(dialog) = view.dialog {
-        let mut fitted = dialog.clone();
-        fitted.relayout(area);
-        overlays::render_dialog(buf, area, &fitted, view.hover_point);
+    if let Some(tooltip) = &view.tooltip {
+        overlays::render_tooltip(buf, area, tooltip);
     }
-    if let Some(prompt) = view.rename {
-        overlays::render_rename_prompt(buf, area, prompt);
+    match view.modal {
+        Some(Modal::Menu(menu)) => {
+            let mut fitted = menu.clone();
+            fitted.relayout(area);
+            overlays::render_menu(buf, area, &fitted, view.hover_point);
+        }
+        Some(Modal::Dialog(dialog)) => {
+            let mut fitted = dialog.clone();
+            fitted.relayout(area);
+            overlays::render_dialog(buf, area, &fitted, view.hover_point);
+        }
+        Some(Modal::Rename(prompt)) => {
+            overlays::render_rename_prompt(buf, area, prompt);
+        }
+        None => {}
     }
 }
 
